@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Kaworu
+GenericName=RAM Stability Test
+Comment=Multi-threaded RAM stability test with page-size iteration
+Exec=kaworu-gui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

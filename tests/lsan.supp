@@ -1,0 +1,2 @@
+# fontconfig keeps its config/cache for the process lifetime (allocated during QApplication setup), not a Kaworu leak
+leak:libfontconfig.so
