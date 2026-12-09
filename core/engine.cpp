@@ -219,6 +219,7 @@ static double now_s()
 namespace {
 struct PerThread {
     std::atomic<uint64_t> verified { 0 }, errors { 0 };
+    std::atomic<uint64_t> phase_base { 0 };   // `verified` when this thread's current phase began
     std::atomic<int> cpu { -1 };
     std::atomic<bool> active { false };
     bool reached = false;   // this thread's own coverage limit; touched by its worker only
@@ -375,6 +376,7 @@ void Engine::Impl::test_loop(unsigned t, Region &r, unsigned ph, PageSize pg)
     const uint64_t cov_limit = cfg.coverage_limit > 0 ? (uint64_t)(cfg.coverage_limit / 100.0 * (double)r.len) : 0;
     const uint64_t phase_share = phase_target / cfg.threads;
     uint64_t in_phase = 0;
+    per[t].phase_base = per[t].verified.load();
     bool phase_reached = false;
     volatile double sink = 0;
     for (uint64_t pass = 0;; pass++) {
@@ -638,6 +640,11 @@ Snapshot Engine::snapshot() const
         s.threads.push_back({ m.region_bytes ? (double)m.per[t].verified / (double)m.region_bytes : 0, m.per[t].errors,
                               m.per[t].cpu, m.per[t].active });
         s.min_thread_coverage = t ? std::min(s.min_thread_coverage, s.threads.back().coverage) : s.threads.back().coverage;
+        if (s.phases > 1 && m.phase_target >= m.cfg.threads) {
+            const uint64_t base = m.per[t].phase_base, v = m.per[t].verified;   // base first: it only moves up to `verified`
+            const double p = std::min(1.0, (double)(v > base ? v - base : 0) / (double)(m.phase_target / m.cfg.threads));
+            s.phase_progress = t ? std::min(s.phase_progress, p) : p;
+        }
     }
     return s;
 }

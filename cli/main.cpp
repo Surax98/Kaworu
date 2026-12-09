@@ -10,7 +10,9 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#include <vector>
 
 using namespace kaworu;
 
@@ -130,6 +132,44 @@ static int show_info(bool json)
     return 0;
 }
 
+// "4K", "2M THP", "1G HugeTLB": the size and the mechanism of the running phase
+static std::string page_label(const PageSize &p)
+{
+    std::string n = p.kb >= 1048576 ? std::to_string(p.kb >> 20) + "G" : p.kb >= 1024 ? std::to_string(p.kb >> 10) + "M" : std::to_string(p.kb) + "K";
+    return n + (p.kind == PageKind::Thp ? " THP" : p.kind == PageKind::Hugetlb ? " HugeTLB" : "");
+}
+
+static int term_cols()
+{
+    winsize w {};
+    return ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_col ? w.ws_col : 80;
+}
+
+// Terminal columns of a UTF-8 string, ANSI colour codes excluded (every character used here is one column wide).
+static size_t cols(const std::string &s)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\033') { while (i < s.size() && s[i] != 'm') i++; continue; }
+        n += ((unsigned char)s[i] & 0xC0) != 0x80;
+    }
+    return n;
+}
+
+// Live status segments: priority 0 is always shown, higher numbers are dropped first on a narrow terminal.
+struct Seg { int prio; std::string text; };
+static std::string fit(std::vector<Seg> segs, size_t width)
+{
+    for (;;) {
+        std::string line;
+        for (const auto &g : segs) line += (line.empty() ? "" : " | ") + g.text;
+        int worst = 0;
+        for (const auto &g : segs) worst = std::max(worst, g.prio);
+        if (cols(line) <= width || worst == 0) return line;
+        segs.erase(std::find_if(segs.rbegin(), segs.rend(), [&](const Seg &g) { return g.prio == worst; }).base() - 1);
+    }
+}
+
 int main(int argc, char **argv)
 {
     std::vector<std::string> args(argv + 1, argv + argc);
@@ -207,7 +247,8 @@ int main(int argc, char **argv)
         fflush(stdout);
     }
 
-    double max_speed = 0, last_print = -10;
+    double max_speed = 0, last_print = -10, peak_rate = 0, phase_t0 = 0;
+    unsigned phase_seen = ~0u;
     size_t seen_errors = 0;
     uint64_t logged_errors = 0;
     unsigned last_phase = ~0u;
@@ -256,6 +297,21 @@ int main(int argc, char **argv)
         if (s.coverage * 100 > o.s.max_speed_delay) max_speed = std::max(max_speed, s.speed_mb_s);
         double inst = rate.add(s.elapsed_s, s.verified_bytes);
         bool done = s.state == State::Finished;
+        // Live figures. The rolling rate vs its peak shows throttling or background load at once.
+        if (s.phase != phase_seen) { phase_seen = s.phase; phase_t0 = s.elapsed_s; }
+        const double rate = inst > 0 ? inst : s.speed_mb_s;
+        if (s.state == State::Running && s.coverage * 100 > o.s.max_speed_delay && inst > 0) peak_rate = std::max(peak_rate, inst);
+        const double rate_pct = peak_rate > 0 && inst > 0 ? 100 * inst / peak_rate : -1;
+        const unsigned passes = (unsigned)s.min_thread_coverage;   // every byte of every region checked this many times
+        unsigned active = 0;
+        for (const auto &t : s.threads) active += t.active;
+        const double err_rate = s.elapsed_s > 0 ? (double)s.errors * 60 / s.elapsed_s : 0;
+        double eta = -1, rot_in = -1;   // from the slowest thread's own pace: it decides when the test or phase ends
+        if (cfg.coverage_limit > 0 && s.min_thread_coverage > 0)
+            eta = std::max(0.0, (cfg.coverage_limit / 100 - s.min_thread_coverage) * s.elapsed_s / s.min_thread_coverage);
+        if (cfg.duration_s > 0) eta = eta < 0 ? std::max(0.0, cfg.duration_s - s.elapsed_s) : std::min(eta, std::max(0.0, cfg.duration_s - s.elapsed_s));
+        if (s.state == State::Running && s.phase_progress > 0.01 && s.phase_progress < 1 && s.elapsed_s > phase_t0)
+            rot_in = (1 - s.phase_progress) * (s.elapsed_s - phase_t0) / s.phase_progress;
         if (done || s.elapsed_s - last_print >= period) {
             last_print = s.elapsed_s;
             if (json)
@@ -263,21 +319,50 @@ int main(int argc, char **argv)
                                      num(s.coverage * 100, 3) + ",\"speed_mb_s\":" + num(s.speed_mb_s, 1) + ",\"rate_mb_s\":" + num(inst, 1) +
                                      ",\"max_speed_mb_s\":" + num(max_speed, 1) + ",\"errors\":" + std::to_string(s.errors) +
                                      ",\"page\":" + jstr(s.page.spec()) + ",\"phase\":" + std::to_string(s.phase + 1) +
-                                     ",\"backed_percent\":" + num(s.backed_percent, 1) + ",\"locked\":" + (s.locked ? "true" : "false"));
+                                     ",\"backed_percent\":" + num(s.backed_percent, 1) + ",\"locked\":" + (s.locked ? "true" : "false") +
+                                     ",\"min_thread_coverage\":" + num(s.min_thread_coverage * 100, 3) +
+                                     (s.dimm_now_c >= 0 ? ",\"dimm_c\":" + num(s.dimm_now_c, 1) : "") + ",\"passes\":" + std::to_string(passes) +
+                                     ",\"page_label\":" + jstr(page_label(s.page)) + ",\"active_threads\":" + std::to_string(active) +
+                                     ",\"peak_rate_mb_s\":" + num(peak_rate, 1) +
+                                     (s.phase_progress >= 0 ? ",\"phase_progress\":" + num(s.phase_progress * 100, 1) : "") +
+                                     (rot_in >= 0 ? ",\"rotate_in_s\":" + num(rot_in, 1) : "") + (eta >= 0 ? ",\"eta_s\":" + num(eta, 1) : ""));
             else if (!done) {
-                char line[400];
-                std::string eta;
-                if (s.state == State::Running && s.speed_mb_s > 0) {
-                    double n = cfg.coverage_limit > 0 ? finish_s(s.coverage, cfg.coverage_limit, cfg.size_mb, s.speed_mb_s)
-                                                      : next_full_coverage_s(s.coverage, cfg.size_mb, s.speed_mb_s);
-                    eta = (cfg.coverage_limit > 0 ? "  done in " : "  next 100% in ") + format_duration(n);
+                char b[64];
+                auto fmt = [&](const char *f, auto... v) { snprintf(b, sizeof b, f, v...); return std::string(b); };
+                const bool red = tty && s.errors, slow = rate_pct >= 0 && rate_pct < 90;
+                std::vector<Seg> g;
+                if (s.state != State::Running) g.push_back({ 0, to_string(s.state) });
+                else {
+                    std::string pg = page_label(s.page);
+                    if (s.phases > 1) pg += fmt(" %u/%u", s.phase % s.phases + 1, s.phases);
+                    if (s.backed_percent >= 0 && s.backed_percent < 99.5) pg += fmt(" (%.0f%% backed)", s.backed_percent);
+                    g.push_back({ 0, pg });
+                    if (rot_in >= 0) g.push_back({ 4, "rot " + format_duration(rot_in) });
                 }
-                snprintf(line, sizeof line, "%s%-10s %s%s | coverage %8.2f%% | %s MB/s (max %s) | %s | errors %llu%s%s",
-                         tty ? "\r\033[K" : "", to_string(s.state), s.page.name().c_str(),
-                         s.phases > 1 ? (" (" + std::to_string(s.phase % s.phases + 1) + "/" + std::to_string(s.phases) + ")").c_str() : "",
-                         s.coverage * 100, grouped(inst > 0 ? inst : s.speed_mb_s).c_str(), grouped(max_speed).c_str(),
-                         format_duration(s.elapsed_s).c_str(), (unsigned long long)s.errors, eta.c_str(), tty ? "" : "\n");
-                fputs(line, stdout);
+                g.push_back({ 0, fmt("cov %.1f%% min %.1f%%", s.coverage * 100, s.min_thread_coverage * 100) });
+                g.push_back({ 3, fmt("pass %u", passes) });
+                g.push_back({ 1, fmt("%.1f GB/s", rate / 1024) + (rate_pct >= 0 ? fmt(" %s%.0f%% pk%s", tty && slow ? "\033[33m" : "", rate_pct, tty && slow ? "\033[0m" : "") : "") });
+                g.push_back({ 5, fmt("%u thr %s", active, to_string(cfg.cache)) });
+                if (s.dimm_now_c >= 0) g.push_back({ 2, fmt("DIMM %.1f°C", s.dimm_now_c) });
+                g.push_back({ 1, format_duration(s.elapsed_s) + (eta >= 0 ? " ETA " + format_duration(eta) : "") });
+                g.push_back({ 0, (red ? "\033[1;31m" : "") + fmt("errors %llu", (unsigned long long)s.errors) +
+                                     (s.errors ? fmt(" (%.2f/min)", err_rate) : "") + (red ? "\033[0m" : "") });
+                std::string line;
+                if (tty) line = "\r\033[K" + fit(g, (size_t)term_cols() - 1);
+                else {   // one parseable key=value record
+                    std::string pg = page_label(s.page);
+                    std::replace(pg.begin(), pg.end(), ' ', '-');
+                    line = "t=" + format_duration(s.elapsed_s) + " state=" + to_string(s.state) + " page=" + pg +
+                           fmt(" phase=%u/%u", s.phase % s.phases + 1, s.phases);
+                    if (rot_in >= 0) line += " rotate_in=" + format_duration(rot_in);
+                    line += fmt(" cov=%.1f min_cov=%.1f passes=%u", s.coverage * 100, s.min_thread_coverage * 100, passes) +
+                            fmt(" rate_gbs=%.1f peak_gbs=%.1f", rate / 1024, peak_rate / 1024) + fmt(" threads=%u", active) +
+                            " cache=" + to_string(cfg.cache);
+                    if (s.dimm_now_c >= 0) line += fmt(" dimm_c=%.1f", s.dimm_now_c);
+                    if (eta >= 0) line += " eta=" + format_duration(eta);
+                    line += fmt(" errors=%llu err_per_min=%.2f\n", (unsigned long long)s.errors, err_rate);
+                }
+                fputs(line.c_str(), stdout);
                 fflush(stdout);
             }
         }
@@ -300,9 +385,11 @@ int main(int argc, char **argv)
                            (s.dimm_max_c >= 0 ? ",\"dimm_start_c\":" + num(s.dimm_start_c, 1) + ",\"dimm_max_c\":" + num(s.dimm_max_c, 1) +
                                                     ",\"dimm_end_c\":" + num(s.dimm_now_c, 1) : ""));
     else {
-        printf("%s%s: %s after %s, coverage %.1f%%, %llu error(s), average %s MB/s, max %s MB/s (%s)\n", tty ? "\r\033[K" : "", result,
-               to_string(s.reason), format_duration(s.elapsed_s).c_str(), s.coverage * 100, (unsigned long long)s.errors,
-               grouped(s.speed_mb_s).c_str(), grouped(max_speed).c_str(), (std::to_string(s.test_bytes >> 20) + " MB test size").c_str());
+        printf("%s%s: %s after %s | coverage %.1f%%, slowest thread %.1f%% (%u full pass(es)) | %llu error(s) | "
+               "average %.1f GB/s, max %.1f, peak rolling %.1f | %s MB on %u threads\n",
+               tty ? "\r\033[K" : "", result, to_string(s.reason), format_duration(s.elapsed_s).c_str(), s.coverage * 100,
+               s.min_thread_coverage * 100, (unsigned)s.min_thread_coverage, (unsigned long long)s.errors, s.speed_mb_s / 1024,
+               max_speed / 1024, peak_rate / 1024, grouped((double)(s.test_bytes >> 20)).c_str(), cfg.threads);
         if (!summary.empty()) printf("Errors: %s\n", summary.c_str());
         if (s.dimm_max_c >= 0) printf("DIMM temperature: %.1f -> %.1f °C (max %.1f)\n", s.dimm_start_c, s.dimm_now_c, s.dimm_max_c);
     }

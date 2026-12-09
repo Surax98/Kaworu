@@ -66,6 +66,7 @@ struct Snapshot {
     double backed_percent = -1;         // share of memory on the requested page size, -1 unknown
     bool locked = false;
     double min_thread_coverage = 0;     // coverage limits apply to every thread: the slowest decides
+    double phase_progress = -1;         // slowest thread's share of its page-size rotation target (0..1), -1 = no rotation
     double dimm_start_c = -1, dimm_max_c = -1, dimm_now_c = -1;   // hottest DIMM sensor, -1 = none
     int64_t ecc_ce = -1, ecc_ue = -1;   // EDAC corrected / uncorrected errors since the start, -1 = no EDAC
     std::vector<ThreadStats> threads;
