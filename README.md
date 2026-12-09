@@ -17,7 +17,8 @@ A clean-room Linux successor of KGuiX, with memtest's page-size selection and ro
 - 📐 Any page size the kernel offers: 4 KB, THP/mTHP and hugetlb, or rotate through several
 - 🧊 CPU cache modes, two RNGs and an optional FPU stress, as in KGuiX
 - 🌡️ System view: CPU topology, caches, temperatures (incl. DIMMs), memory modules, privileges
-- 🚨 Every error reports the thread, offset, expected and actual value; results go to a KGuiX-style history log
+- 🧪 The Karhu RAM Test algorithm and coverage scale, so percentages compare directly with KGuiX
+- 🚨 Every error reports the thread, region checksums and whether the bad data is stored; results go to a KGuiX-style history log
 
 ## 📦 Requirements
 

@@ -54,7 +54,7 @@ The UI never waits on test work.
    each page size gets a phase of `--rotate-every` % coverage, then all memory is freed and re-allocated with the
    next size (§9).
 6. **Stop**: on Stop/Ctrl+C, a coverage/error/duration limit, or an allocation failure. Workers finish the current
-   4 MiB block, release their memory, THP settings are restored and the lock is released.
+   4 KiB block, release their memory, THP settings are restored and the lock is released.
 7. **Report**: the verdict (`PASSED`, `FAILED: N error(s)`, `STOPPED`, `ABORTED`) goes to the screen and the
    history log.
 
@@ -116,64 +116,71 @@ Locked, pre-faulted memory matters: a page that is swapped out, or never touched
 
 ## 5. The test algorithm
 
-Every worker repeats **passes** over its region until told to stop. A pass is two sweeps:
+The engine mirrors `ramtest.dll`, the Karhu RAM Test engine shipped with KGuiX 2.1.4.1, read from its machine
+code. Every worker repeats **iterations** over its region until told to stop:
 
 ```
-seed ← new seed for this pass
-for each 4 MiB block b:   fill   block b with generator(seed, b)     ← write sweep
-for each 4 MiB block b:   verify block b against generator(seed, b)  ← read sweep
+fill the region with random data                       ← RtlGenRandom per 4 KiB block, or xorwow
+ref ← checksum(region)
+4 rounds:   key ← ref
+            for each 4 KiB block b:  transform b by key;  key ← checksum(b)
+4 rounds:   key ← ref
+            for each 4 KiB block b:  c ← checksum(b);  undo the transform of b by key;  key ← c
+checksum(region) must equal ref, else one error
 ```
 
-**Write the whole region, then read it all back.** Between writing a word and reading it, the thread writes the
-rest of its region, and every other thread does the same at the same time. The data has to survive refresh
-cycles and heavy traffic on the memory controller; it is never served straight from the CPU caches. This is what
-exposes weak timings, voltages and marginal DIMMs.
+- **Transforms.** `key & 3` picks the operation applied to every 64-bit word of the block: add the key,
+  subtract it, XOR with it, or invert (NOT). Every key comes from the checksum of the block just written, so
+  one wrong bit changes every key after it. The undo rounds use the same keys in the same order, so a clean
+  iteration ends with the original data.
+- **Checksum.** Fletcher-64 over 32-bit words. With AVX2, four interleaved lanes are merged at the end, exactly as
+  in `ramtest.dll`.
+- **Traffic.** Per iteration every byte of the region is written to DRAM 9 times (the fill and 8 transforms)
+  and read about 11 times. In `default` cache mode it is read about 15 times, because every block is flushed
+  before it is checksummed. Each block ends with a `sched_yield()` (`Sleep(0)` on Windows).
 
-**Patterns.** Every block's data comes from a generator seeded with `(pass seed, block index)`. The verify
-sweep regenerates the same stream instead of keeping a copy, so the whole region is tested with no reference
-memory. Random 64-bit words flip roughly half the bits on every write, in patterns that change every pass.
+| RNG | Fill |
+| --- | --- |
+| `default` | `getrandom()` for every 4 KiB block (`RtlGenRandom` in Karhu) |
+| `xorwow` | Marsaglia's xorwow over the whole region; per-thread state seeded once from `getrandom()` |
 
-| RNG | Generator | Seeding |
-| --- | --- | --- |
-| `default` | splitmix64 stream: a 64-bit counter through a strong mixer | a fresh `getrandom()` seed per thread, per pass |
-| `xorwow` | Marsaglia's xorwow (two 32-bit outputs per word) | derived from a per-run random base, the thread, the phase and the pass |
+**Cache modes.** Karhu maps its memory uncached (`disabled`) or write-combining (`writecombine`). Linux has no
+such user mappings, so those two use non-temporal stores in the transforms. `default` flushes like Karhu
+(`clflushopt`, else `clflush`): the region after the fill and before the final checksum, and each block before
+it is checksummed. On non-x86-64 machines there are no flushes or non-temporal stores.
 
-**Cache modes.** Linux has no uncached user mappings, so the four KGuiX modes are approximated with
-store type and cache flushes (x86-64; elsewhere every mode behaves as `enabled`):
-
-| Mode | Write sweep | Before verifying a block | Effect |
+| Mode | Transform stores | Flushes | Karhu |
 | --- | --- | --- | --- |
-| `disabled` | non-temporal stores (`movnti`) | `clflush` every line | reads and writes both go to DRAM; slowest |
-| `writecombine` | non-temporal stores | nothing | writes bypass the cache |
-| `default` | normal stores | `clflush` every line | reads come from DRAM |
-| `enabled` | normal stores | nothing | fastest; also catches cache faults |
+| `disabled` | non-temporal (`movnti`) | as `default` | `PAGE_NOCACHE` memory |
+| `writecombine` | non-temporal | none | `PAGE_WRITECOMBINE` memory |
+| `default` | normal | region and every block | the same |
+| `enabled` | normal | none | the same |
 
-With 4 MiB blocks and a region far larger than the caches, `enabled` still reads mostly from DRAM; the other modes
-guarantee it.
+**FPU stress** (optional). Before each block's checksum, the worker runs Karhu's FPU loop 64 times. Eight values
+(eight 4-wide vectors with AVX) go through dependent multiply, add, divide and subtract rings. It raises power
+draw and temperature, which can expose memory-controller instability that only shows under load.
 
-**FPU stress** (optional). After verifying each block, the worker runs a short floating-point multiply-add loop
-whose length is proportional to the block size. It raises power draw and temperature, which can expose
-memory-controller instability that only shows under load.
+**Differences from Karhu.**
+- Workers check the stop flag between blocks, not only between rounds, so Stop is quick on big regions.
+- Each thread has its own allocation (page size, NUMA node, pinning) instead of a slice of one big one.
+- A page-size phase ends between iterations, so no work is left unchecked.
 
 ## 6. Detecting and reporting errors
 
-- Verification compares every 64-bit word. **The error count is the number of mismatching words.**
-  One flipped bit gives one error; a bad burst can give many.
-- When a block has mismatches, the worker scans it again and records up to 16 errors from it. The first
-  mismatch is always recorded with the value from the original read, because a read error may not repeat.
-- At most **1000 errors are recorded in detail**. Each record has the time, coverage, phase, thread, byte offset in
-  the thread's region, page size, expected value, actual value and their XOR. The XOR shows exactly which bits
-  flipped. Errors beyond 1000 are still counted.
-- **Stored or read-only.** Each recorded word is flushed from the caches (`clflush`) and read again from DRAM:
+- **The error count is the number of iterations whose region checksum came back different**, per thread, as in
+  Karhu. Any number of flipped bits in one region during one iteration counts as one error.
+- At most **1000 errors are recorded in detail**. Each record has the time, coverage, phase, thread, page size and
+  the expected and actual region checksums. Errors beyond 1000 are still counted. The checksum covers the whole
+  region, so there is no word offset or bit pattern: Karhu doesn't report one either.
+- **Stored or read-only.** After a mismatch the region is flushed (`clflush`) and checksummed again from DRAM:
   - *stored*: still wrong, so the data in memory is bad (cell, retention or write problem: tRFC, tREFI, tWR, VDD);
   - *read-only*: correct the second time, so only that read went wrong (read path / memory controller: RTT,
     VDDQ, VSOC, read timings).
-- **Physical address.** As root, each record also gets the physical address (from `/proc/self/pagemap`). Memory
-  is re-allocated every phase, so only physical addresses show whether the same cell fails again.
+- **Physical address.** As root, the record also gets the physical address of the region start (from
+  `/proc/self/pagemap`).
 - **DIMM temperature.** The hottest DIMM sensor (`spd5118`, `jc42`) at the time of the error, when there is one.
-- **Summary.** At the end, the CLI, the GUI log and the history give a digest of the recorded errors: how many
-  distinct locations (and physical addresses), how many stored vs read-only, and which bit positions flipped
-  (one bit in most errors usually means one data line or chip).
+- **Summary.** At the end, the CLI, the GUI log and the history give a digest: how many mismatches, in how
+  many thread regions, and how many stored vs read-only.
 - The history log keeps the first 50 errors (time, and DIMM temperature when known), then writes "Game Over",
   as KGuiX does.
 - With *Beep on error*, the terminal bell (CLI) or system beep (GUI) rings.
@@ -185,29 +192,31 @@ always 0.
 
 | Value | Definition |
 | --- | --- |
-| **Coverage** | bytes verified by all threads ÷ test size, as in KGuiX. Only the read sweep counts. |
-| **Slowest thread** | the lowest per-thread coverage. Threads run at different speeds (P- and E-cores, SMT siblings, NUMA), so this is the figure that guarantees "every byte checked N times": 1000 % here = every byte of every region ten times. |
-| **Test speed** | bytes verified ÷ elapsed time (MB/s), the KGuiX average. |
-| **Live rate** | verified MB/s over the last ≥ 0.5 s; this is what the graph draws. |
+| **Coverage** | Karhu's: every round a thread starts adds 0.125 × 0.075 = 0.9375 % of its share. One iteration (8 rounds) on every thread = 7.5 %; 100 % ≈ 13.3 iterations. |
+| **Slowest thread** | the lowest per-thread coverage. Threads run at different speeds (P- and E-cores, SMT siblings, NUMA), so this is the figure that guarantees "every region tested N %". |
+| **Test speed** | coverage × test size ÷ elapsed time (MB/s), the KGuiX average. |
+| **Live rate** | the same over the last ≥ 0.5 s; this is what the graph draws. It moves in steps, one per round. |
 | **Max speed** | highest test speed after the *max speed delay* coverage (default 15 %), so the slow start doesn't count. |
 | **Per thread** | each worker's own coverage of its region and its error count. |
 | **Next / ETA** | GUI: time to the next full 100 %, or to the coverage limit if one is set: `(target − slowest thread) × size ÷ speed`. CLI: end of a finite run only (§12). |
 | **Page size, backed %** | the page size of the running phase and how much memory really got it (§4). |
 
-Because every byte is both written and read, the real memory traffic is about twice the shown speed.
+The shown speed is Karhu's unit, not memory traffic. One iteration moves 20–24 region sizes through DRAM
+(§5) but counts as 7.5 % coverage, so real traffic is roughly 300 times the shown speed. Coverage numbers
+compare directly with Karhu's.
 
 ## 8. Stop conditions
 
 | Condition | Checked | Option |
 | --- | --- | --- |
-| Coverage limit | after every verified block; the test stops when **every thread** has reached it (finished threads keep testing, so the load stays the same) | `-c PCT` / *Max coverage* |
+| Coverage limit | at every round start; the test stops when **every thread** has reached it (finished threads keep testing, so the load stays the same) | `-c PCT` / *Max coverage* |
 | Error limit | on every error | `-e N` / *Stop on error limit* (1–100 in the GUI) |
 | Duration | every 10 ms by the controller | `-d TIME` / *Max duration* |
 | User | Stop button, `Ctrl+C`, SIGTERM/SIGHUP | — |
 | Failure | a region couldn't be allocated | — |
 
-Stopping is cooperative. Workers check the stop flag between 4 MiB blocks, finish the current block, free their
-memory and exit. A second `Ctrl+C` in the CLI quits immediately (THP settings are still restored).
+Stopping is cooperative. Workers check the stop flag between 4 KiB blocks, free their memory and exit. The
+iteration in progress is not checked, as in Karhu. A second `Ctrl+C` in the CLI quits immediately (THP settings are still restored).
 
 ## 9. Page sizes and page-size iteration
 
@@ -226,8 +235,8 @@ phase. The saved settings come back for 4 KB and hugetlb phases, at the end of t
 or SIGHUP. The restore path is async-signal-safe.
 
 **Iteration.** With several page sizes (`-p 2m,4k` or *Iterate*), phase *k* uses size *k* modulo the list length.
-When every thread has verified `--rotate-every` % of its own region in the phase (default 500 %), all workers
-stop, free everything, and re-allocate with the next size. The `auto` set follows memtest:
+When every thread has reached `--rotate-every` % coverage of its own region in the phase (default 500 %), all
+workers finish their current iteration, free everything, and re-allocate with the next size. The `auto` set follows memtest:
 - **Without root**: the current THP size, then 4 KB.
 - **As root**: the largest THP size, 4 KB, then every other THP size, largest first.
 
@@ -242,13 +251,13 @@ pick page size, switch THP (root)
                  ── A ──                allocate + fault in + lock region
                  ── B ──
 measure backed %, log the phase
-                 ── C ──                fill / verify passes until stop or phase end
+                 ── C ──                Karhu iterations until stop or phase end
 watch the duration, update the state
                  ── D ──                memory released
 next phase, or finish: restore THP, release the lock
 ```
 
-- Progress counters (verified bytes, errors, per-thread stats) are atomics. A snapshot never blocks a worker.
+- Progress counters (rounds, errors, per-thread stats) are atomics. A snapshot never blocks a worker.
 - Error records and messages are behind a mutex, which is only taken when something is found.
 - The GUI polls every *Refresh interval* (default 150 ms). The CLI redraws every 0.25 s on a terminal, every 5 s
   when piped, and every 1 s in JSON mode.
@@ -314,8 +323,8 @@ fields go first: threads/cache, rotation, passes and % of peak, DIMM, then speed
 - page size and mechanism of the running phase (`4K`, `2M THP`, `1G HugeTLB`), phase *k* of *n*, and how much
   memory really got it when below 100 %; `rot` = time to the next page-size rotation;
 - `cov` = KGuiX coverage, `min` = slowest thread, `pass` = full passes of every region (whole `min` hundreds);
-- verified GB/s over the last ≥ 0.5 s and its share of the peak so far (yellow below 90 %: throttling or
-  background load). Memory traffic is about twice the verified rate;
+- the test speed over the last ≥ 0.5 s in Karhu's unit (§7) and its share of the peak so far (yellow below
+  90 %: throttling or background load);
 - `ETA` = end of a finite run (coverage limit from the slowest thread's own pace, or duration, whichever is first);
 - errors in red with their rate per minute.
 
@@ -330,13 +339,14 @@ t=0:00:03:12 state=running page=2M-THP phase=1/2 rotate_in=0:00:00:41 cov=512.3 
 ## 13. KGuiX → Linux mapping
 
 KGuiX 2.1.4.1 is a .NET 6 WPF app. Its test engine is Karhu's licensed `ramtest.dll` (`StartTest`, `StopTest`,
-`GetCoverage`, `GetErrorCount`, `SetCpuCache`, `SetRng`, `SetStressFpu`). Kaworu reimplements the behaviour,
-not the code: the engine is original.
+`GetCoverage`, `GetErrorCount`, `SetCpuCache`, `SetRng`, `SetStressFpu`). Kaworu's engine mirrors its
+algorithm, coverage and options (§5).
 
 | KGuiX / Windows | Kaworu / Linux |
 | --- | --- |
 | `ramtest.dll`: `VirtualAlloc`, OpenMP threads | `mmap` + `madvise`/`MAP_HUGETLB`, `std::thread` workers with barriers |
-| `RtlGenRandom` (`SystemFunction036`) | `getrandom()` seeds |
+| `RtlGenRandom` (`SystemFunction036`) | `getrandom()` |
+| `Sleep(0)` between blocks | `sched_yield()` |
 | `GlobalMemoryStatusEx` | `/proc/meminfo` |
 | `SetProcessWorkingSetSize` ("free memory") | drop caches + compact memory (root, via `pkexec`) |
 | Process priority class | `SCHED_IDLE`, `nice -10` or `SCHED_RR` on the worker threads |
@@ -358,8 +368,8 @@ Carried over from KGuiX:
 
 - **Only the memory under test is tested.** Memory used by the kernel, your desktop and the ~5 % left free is
   not. Close big programs for the widest coverage.
-- **No DIMM slot.** An error gives the offset inside the thread's region, and the physical address as root, but
-  not a DIMM slot. Swap or reseat modules to locate a bad one.
+- **No location.** An error names the thread region (and its physical start address as root), not a word or a
+  DIMM slot. Swap or reseat modules to locate a bad one.
 - **ECC hides what it corrects.** On ECC systems, corrected errors never reach the test. When the kernel's EDAC
   driver is loaded, Kaworu reports how many errors ECC corrected during the run; DDR5's on-die ECC is invisible to
   any software.
