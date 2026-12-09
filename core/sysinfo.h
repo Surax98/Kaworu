@@ -24,7 +24,7 @@ struct Topology {
     std::vector<Cache> caches; // one entry per distinct (level, type, size)
     int nodes = 1;
     int physical_cores() const;
-    std::vector<int> pin_order() const;   // one thread per physical core first, then SMT siblings
+    std::vector<int> pin_order() const;   // CPUs this process may use: one per physical core first, then SMT siblings
 };
 Topology read_topology();
 

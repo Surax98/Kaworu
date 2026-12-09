@@ -279,6 +279,7 @@ void Engine::Impl::setup_thread(unsigned t)
         CPU_ZERO(&set);
         CPU_SET(cpus[t], &set);
         if (pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0) per[t].cpu = cpus[t];
+        else msg("can't pin some threads to their CPU: they run unpinned", true);
     }
     switch (cfg.priority) {
     case Priority::Idle: {

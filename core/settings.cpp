@@ -5,6 +5,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <sched.h>
 #include <sstream>
 #include <unistd.h>
 
@@ -112,7 +113,8 @@ void Settings::clamp()
 
 unsigned Settings::resolved_threads() const
 {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    cpu_set_t allowed;   // taskset / cgroup cpusets: only the CPUs we may run on
+    long n = sched_getaffinity(0, sizeof allowed, &allowed) == 0 ? CPU_COUNT(&allowed) : sysconf(_SC_NPROCESSORS_ONLN);
     unsigned cpus = n > 0 ? (unsigned)n : 1;
     return threads ? std::min(threads, cpus) : cpus;
 }

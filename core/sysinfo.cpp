@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
+#include <sched.h>
 #include <sstream>
 #include <sys/resource.h>
 #include <tuple>
@@ -80,9 +81,12 @@ int Topology::physical_cores() const
 
 std::vector<int> Topology::pin_order() const
 {
+    cpu_set_t allowed;   // taskset / cgroup cpusets: pinning outside the mask fails
+    const bool mask = sched_getaffinity(0, sizeof allowed, &allowed) == 0;
+    auto ok = [&](const Cpu &c) { return !mask || (c.id < CPU_SETSIZE && CPU_ISSET(c.id, &allowed)); };
     std::vector<int> o;
-    for (const Cpu &c : cpus) if (c.smt_primary) o.push_back(c.id);
-    for (const Cpu &c : cpus) if (!c.smt_primary) o.push_back(c.id);
+    for (const Cpu &c : cpus) if (c.smt_primary && ok(c)) o.push_back(c.id);
+    for (const Cpu &c : cpus) if (!c.smt_primary && ok(c)) o.push_back(c.id);
     return o;
 }
 

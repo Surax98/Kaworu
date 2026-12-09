@@ -358,8 +358,8 @@ static void t_topology()
     CHECK(parse_cpulist("").empty() && parse_cpulist("5-2").empty());
     Topology t = read_topology();
     CHECK(!t.cpus.empty() && t.physical_cores() >= 1 && t.physical_cores() <= (int)t.cpus.size());
-    auto o = t.pin_order();
-    CHECK(o.size() == t.cpus.size());
+    auto o = t.pin_order();   // only the CPUs this process may run on
+    CHECK(!o.empty() && o.size() <= t.cpus.size());
     CHECK(std::set<int>(o.begin(), o.end()).size() == o.size());
     CHECK(t.nodes >= 1);
 }
