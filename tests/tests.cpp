@@ -115,7 +115,7 @@ static void t_cli_args()
     for (auto bad : std::vector<std::vector<std::string>> {
              { "--bogus" }, { "-t" }, { "-t", "0" }, { "-m", "abc" }, { "-m", "150%" }, { "--cache", "x" },
              { "-d", "5x" }, { "-c", "-1" }, { "--fpu=1" }, { "--rotate-every", "0" }, { "-m", "1e30M" },
-             { "-m", "17592186044480M" } }) {
+             { "-m", "17592186044480M" }, { "-e", "101" } }) {
         p(bad);
         CHECK(!err.empty());
     }

@@ -230,7 +230,7 @@ CliOptions parse_cli(const std::vector<std::string> &raw, const Settings &base, 
             if (parse_uint(v, 1000000, &n)) { o.s.stop_on_coverage = n > 0; if (n) o.s.coverage_limit = (unsigned)n; }
             else if (err.empty()) err = "--coverage: expected 0-1000000 (percent)";
         } else if (a == "-e" || a == "--errors") {
-            if (parse_uint(value(), 1000000, &n)) { o.s.stop_on_error = n > 0; if (n) o.s.error_limit = (unsigned)std::min(n, 100ull); }
+            if (parse_uint(value(), 100, &n)) { o.s.stop_on_error = n > 0; if (n) o.s.error_limit = (unsigned)n; }
             else if (err.empty()) err = "--errors: expected 0-100";
         } else if (a == "--stop-on-error") { flag(true); o.s.stop_on_error = true; o.s.error_limit = 1; }
         else if (a == "--no-stop-on-error") { flag(true); o.s.stop_on_error = false; }
