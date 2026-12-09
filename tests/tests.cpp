@@ -398,6 +398,11 @@ static void t_stop_and_restart()
     CHECK(s.reason == StopReason::Coverage && s.coverage >= 1.0);
     s = run(other, c);   // lock released
     CHECK(s.reason == StopReason::Coverage);
+    c.size_mb = 5;   // 2 threads x 2 MiB regions = 4 of 5 MB: the shortfall is reported
+    s = run(e, c);
+    bool warned = false;
+    for (auto &m : e.take_messages()) warned |= m.rfind("testing 4 of the 5 MB", 0) == 0;
+    CHECK(warned && s.test_bytes == 4u << 20);
     CHECK(!e.start(Config { .size_mb = 0 }, &err) && !err.empty());
     CHECK(!e.start(Config { .size_mb = (1ull << 44) + 64 }, &err) && !err.empty());   // bytes overflow 64 bits
 }

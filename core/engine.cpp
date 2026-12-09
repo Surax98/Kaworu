@@ -517,6 +517,10 @@ bool Engine::start(const Config &cfg, std::string *error)
     m.phase_target = std::max<uint64_t>(4u << 20, (uint64_t)(cfg.rotate_percent / 100.0 * (double)m.test_bytes));
     m.seed_base = random_u64();
     m.per = std::make_unique<PerThread[]>(cfg.threads);
+    if (m.test_bytes < cfg.size_mb * 1048576 / 10 * 9)
+        m.msg("testing " + std::to_string(m.test_bytes >> 20) + " of the " + std::to_string(cfg.size_mb) +
+              " MB asked: every thread's region is a whole number of " + std::to_string(align >> 20) +
+              " MB pages; use fewer threads or leave out hugetlb:1g");
     const Topology topo = read_topology();
     const auto order = topo.pin_order();
     for (unsigned t = 0; t < cfg.threads; t++) {
