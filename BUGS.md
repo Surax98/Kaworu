@@ -1,16 +1,18 @@
 # Bug ledger
 
+After the fixes: 20/20 ctest (Release), 20/20 ASan+UBSan and 18/18 TSan pass after clean rebuilds, with no new warnings.
+
 Audit of 2026-12-09. Baseline: 20/20 ctest pass (Release), 20/20 ASan+UBSan, 18/18 TSan; no compiler warnings at
 `-Wall -Wextra -Wpedantic`. Extra `-Wshadow -Wconversion -Wnull-dereference -Wduplicated-cond -Wlogical-op` and
 clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noise only, no defects.
 
 | ID | Severity | Location | Status |
 | --- | --- | --- | --- |
-| BUG-001 | medium | gui/mainwindow.cpp:1184 | open |
-| BUG-002 | medium | gui/mainwindow.cpp:509, 683, 688 | open |
-| BUG-003 | low | gui/mainwindow.cpp:856 | open |
-| BUG-004 | low | core/settings.cpp:173 | open |
-| BUG-005 | low | core/engine.cpp:490, core/options.cpp:96 | open |
+| BUG-001 | medium | gui/mainwindow.cpp:1184 | fixed |
+| BUG-002 | medium | gui/mainwindow.cpp:509, 683, 688 | fixed |
+| BUG-003 | low | gui/mainwindow.cpp:856 | fixed |
+| BUG-004 | low | core/settings.cpp:173 | fixed |
+| BUG-005 | low | core/engine.cpp:490, core/options.cpp:96 | fixed |
 | N-1 | low | core/engine.cpp:195 | won't fix |
 | N-2 | low | gui/main.cpp:133 | unverified |
 
@@ -22,7 +24,7 @@ clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noi
   appends `! CRASH !` to that entry.
 - **Trigger:** a test ends (coverage/error/duration limit) and the window is closed before the next `tick()`.
 - **Fix:** test the UI's `running_` flag instead of the engine state, so a finished-but-unreported run is still closed out.
-- **Status:** open
+- **Status:** fixed in aedb62c. Evidence: GUI self-test "close right after the end: result in history": spins without event processing until the engine ends, then closes. Failed before the fix, passes after.
 
 ## BUG-002: history of the running test can be corrupted from other tabs
 - **Where:** "Log test history" checkbox (gui/mainwindow.cpp:509), "Remove last entry" (683) and "Clear all" (688)
@@ -32,7 +34,7 @@ clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noi
     previous run's entry.
   - "Clear all" mid-run leaves a headerless tail.
 - **Fix:** add these three widgets to `settingsWidgets_`, which are disabled while a test runs.
-- **Status:** open
+- **Status:** fixed in cda9b13. Evidence: GUI self-test "running: history of the running test can't be changed". Failed before, passes after.
 
 ## BUG-003: "Keep window on top" is not applied at startup and not cleared by "Set defaults"
 - **Where:** `MainWindow::uiToSettings`, gui/mainwindow.cpp:856
@@ -40,7 +42,7 @@ clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noi
   - At startup `settingsToUi()` sets both from the saved file, so a saved `topmost = true` never sets `WindowStaysOnTopHint`.
   - "Set defaults" sets `s_.topmost = false` before `uiToSettings()` runs, so the flag stays on while the box shows unchecked.
 - **Fix:** compare the checkbox with the real window flag, and apply the saved flag in the constructor.
-- **Status:** open
+- **Status:** fixed in 66a16a5. Evidence: GUI self-test "set defaults: keep on top off" failed before. With `topmost = true` in the config, "saved setting applied at startup" and "keep on top: on" failed too. All pass after, with 0 Qt warnings.
 
 ## BUG-004: `error_limit = 0` / `coverage_limit = 0` in kaworu.conf silently disable the stop
 - **Where:** `Settings::clamp`, core/settings.cpp:173-174
@@ -50,7 +52,7 @@ clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noi
 - **Trigger:** `printf 'stop_on_error = true\nerror_limit = 0\n' > kaworu.conf; kaworu-cli -m 32M -c 300 --inject-errors 3`
   prints `Stops at: coverage 300%` and runs through 3 errors.
 - **Fix:** clamp both to a lower bound of 1. "Off" is expressed by the `stop_on_*` booleans, as the CLI already does.
-- **Status:** open
+- **Status:** fixed in 8e8d62b. Evidence: `kaworu_tests settings` (0 clamps to 1). The repro now prints `Stops at: coverage 300%  1 error(s)` and stops with "error limit reached".
 
 ## BUG-005: huge test sizes overflow and a different size is tested
 - **Where:** `Engine::start` (core/engine.cpp:490) and `parse_size` (core/options.cpp:96)
@@ -59,7 +61,7 @@ clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noi
 - **Trigger:** `kaworu-cli -m 17592186044480M -t 1 -c 100 --no-lock` (2^44 + 64 MB) prints
   `PASSED ... (64 MB test size)`. `-m 1e30M` reports "test size too small".
 - **Fix:** `parse_size` rejects sizes that don't fit, and `Engine::start` rejects `size_mb` whose byte count overflows.
-- **Status:** open
+- **Status:** fixed in 280b2ad. Evidence: `kaworu_tests cli_args` (`-m 1e30M` and `-m 17592186044480M` are rejected) and `stop_and_restart` (`Engine::start` refuses 2^44+64 MB). The repro now exits 2 with "bad size".
 
 ## N-1: lock file in /tmp when XDG_RUNTIME_DIR is unset (won't fix)
 `InstanceLock` falls back to `/tmp/kaworu-<uid>.lock`. Another local user could pre-create it world-writable and hold
