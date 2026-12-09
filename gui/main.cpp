@@ -3,6 +3,8 @@
 //   kaworu-gui --selftest [png]   scripted test cycles (used by ctest, offscreen); fails on any Qt warning
 #include "mainwindow.h"
 #include <QApplication>
+#include <QDirIterator>
+#include <QFontDatabase>
 #include <QStandardPaths>
 #include <QStyleFactory>
 #include <atomic>
@@ -39,6 +41,11 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     setlocale(LC_NUMERIC, "C");   // Qt set the user locale; the core's printf/strtod must keep '.' (shared files with the CLI)
     QApplication::setStyle(QStyleFactory::create("Fusion"));
+    for (QDirIterator it(":/fonts", { "*.ttf" }); it.hasNext();)   // bundled Inter + JetBrains Mono; system fonts if one fails
+        if (QFontDatabase::addApplicationFont(it.next()) < 0) fprintf(stderr, "kaworu: can't load font %s\n", qPrintable(it.filePath()));
+    QFont ui("Inter");
+    ui.setPixelSize(14);
+    QApplication::setFont(ui);
     MainWindow w;
     if (argc >= 2 && QString(argv[1]) == "--selftest") {
         int fails = w.selfTest(argc >= 3 ? argv[2] : "");

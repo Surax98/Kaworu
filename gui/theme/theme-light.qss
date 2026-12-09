@@ -1,0 +1,49 @@
+/* Kaworu light theme: the dark tokens mapped onto light surfaces. Text and status colours pass 4.5:1 on
+   panel, background and inner surfaces; the accent is the dark-theme teal darkened to 5.3:1 on white. */
+@accent: #0A7A60;
+@onAccent: #FFFFFF;
+@accentTint: #E2F4EE;
+@accentBorder: #A9DCCB;
+@accentMuted: #9FD5C4;
+@cellActive: #D3F0E6;
+@cellActiveBorder: #8FD0BB;
+
+@bg: #F6F7F9;
+@panel: #FFFFFF;
+@panelBorder: #E3E6EB;
+@inner: #F3F5F8;
+@innerBorder: #D6DBE2;
+@button: #EEF1F5;
+@selected: #E6E9EE;
+@divider: #EBEEF2;
+@rowDivider: #EEF0F3;
+@hover: #F3F5F8;
+@pillBorder: #DDE1E7;
+@dashed: #C7CDD6;
+@track: #E6E9EE;
+@switchOff: #D3D8DF;
+
+@text: #14161A;
+@secondary: #353C47;
+@secondary2: #4C5563;
+@muted: #5B6472;
+@dim: #646D7B;
+@idleDot: #9AA3B2;
+@disabledText: #8E96A3;
+@disabledBg: #F0F2F5;
+
+@ok: #11784A;
+@okTint: #E6F5EE;
+@okBorder: #B4E0CA;
+@warn: #9A5500;
+@warnTint: #FFF3E0;
+@warnBorder: #F0CA8E;
+@notice: #875A00;
+@noticeTint: #FFF7E3;
+@noticeBorder: #EDD79C;
+@error: #C2271A;
+@errorTint: #FDECEA;
+@errorBorder: #F1B7B0;
+@poolEmpty: #D9402B;
+
+QCheckBox::indicator:checked { image: url(:/icons/check-light.svg); }

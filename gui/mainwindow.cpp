@@ -10,11 +10,11 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
-#include <QFontDatabase>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPlainTextEdit>
@@ -25,14 +25,15 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStandardItemModel>
 #include <QStyle>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QThread>
 #include <QTime>
 #include <QToolButton>
-#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <cmath>
@@ -63,9 +64,11 @@ TipFilter *tipFilter()
     return f;
 }
 
-QIcon dot(const QColor &c)
+QIcon dot(const QColor &c)   // status dot for combo items and page checkboxes
 {
-    QPixmap pm(12, 12);
+    const qreal dpr = qApp->devicePixelRatio();
+    QPixmap pm(QSize(12, 12) * dpr);
+    pm.setDevicePixelRatio(dpr);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing);
@@ -75,11 +78,35 @@ QIcon dot(const QColor &c)
     return QIcon(pm);
 }
 
-QLabel *label(const QString &t, const char *obj = nullptr)
+QLabel *label(const QString &t, const char *cls = nullptr)
 {
     auto *l = new QLabel(t);
-    if (obj) l->setObjectName(obj);
+    if (cls) setRole(l, cls);
     return l;
+}
+
+QFrame *marker(const char *cls, const char *tone, int size = 8)   // dot / swatch
+{
+    auto *f = new QFrame;
+    f->setFixedSize(size, size);
+    setRole(f, cls, tone);
+    return f;
+}
+
+QHBoxLayout *legendItem(const char *cls, const char *tone, const QString &text)
+{
+    auto *h = new QHBoxLayout;
+    h->setSpacing(6);
+    h->addWidget(marker(cls, tone));
+    h->addWidget(label(text, "note"));
+    return h;
+}
+
+QFont mono(int px = 13)
+{
+    QFont f("JetBrains Mono");
+    f.setPixelSize(px);
+    return f;
 }
 
 QSpinBox *spin(int lo, int hi, const QString &suffix = {})
@@ -90,7 +117,44 @@ QSpinBox *spin(int lo, int hi, const QString &suffix = {})
     s->setAccelerated(true);
     s->setKeyboardTracking(false);   // apply on Enter/focus-out like KGuiX's delayed binding
     s->setButtonSymbols(QAbstractSpinBox::NoButtons);   // KGuiX numeric text boxes; wheel and arrow keys still step
+    if (auto *e = s->findChild<QLineEdit *>()) e->setTextMargins(11, 0, 11, 0);   // QSS padding doesn't reach a spin box's edit field
     return s;
+}
+
+QWidget *scrollPage(QWidget *content)   // a tab page that scrolls vertically when the window is short
+{
+    auto *sc = new QScrollArea;
+    sc->setWidget(content);
+    sc->setWidgetResizable(true);
+    sc->setFrameShape(QFrame::NoFrame);
+    sc->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    return sc;
+}
+
+QWidget *column(std::initializer_list<QWidget *> cards, int minWidth = 0)
+{
+    auto *w = new QWidget;
+    auto *v = new QVBoxLayout(w);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(16);
+    for (QWidget *c : cards) v->addWidget(c);
+    v->addStretch();
+    if (minWidth) w->setMinimumWidth(minWidth);
+    return w;
+}
+
+void fitTable(QTableWidget *t, int maxRows)   // tall enough for its rows (up to maxRows), then it scrolls
+{
+    const int rows = std::min(std::max(1, t->rowCount()), maxRows);
+    t->setFixedHeight(t->horizontalHeader()->sizeHint().height() + rows * t->verticalHeader()->defaultSectionSize() + 4);
+}
+
+QString logHtml(const QString &time, const QString &kind, const QString &text)
+{
+    const Palette &t = theme();
+    const QColor c = kind == "error" ? t("error") : kind == "warn" ? t("warn") : kind == "ok" ? t("ok") : t("secondary");
+    return QString("<span style='color:%1'>%2</span>&nbsp;&nbsp;<span style='color:%3'>%4</span>")
+        .arg(t("dim").name(), time, c.name(), text.toHtmlEscaped());
 }
 
 const char *cacheTips[] = {
@@ -101,63 +165,70 @@ const char *cacheTips[] = {
 };
 }   // namespace
 
-QFrame *MainWindow::card(const QString &title, QLayout *body)
+QFrame *MainWindow::card(const QString &title, QLayout *body, QWidget *right, QWidget *badge)
 {
     auto *f = new QFrame;
-    f->setObjectName("card");
+    setRole(f, "card");
     auto *v = new QVBoxLayout(f);
-    v->setContentsMargins(16, 12, 16, 14);
-    v->setSpacing(10);
-    if (!title.isEmpty()) v->addWidget(label(title.toUpper(), "cardTitle"));
+    v->setContentsMargins(20, 18, 20, 20);
+    v->setSpacing(14);
+    if (!title.isEmpty()) {
+        auto *h = new QHBoxLayout;
+        h->setSpacing(8);
+        h->addWidget(new Caps(title));
+        if (badge) h->addWidget(badge);
+        h->addStretch();
+        if (right) h->addWidget(right);
+        v->addLayout(h);
+    }
     v->addLayout(body);
     return f;
+}
+
+void MainWindow::bindIcon(QAbstractButton *b, const QString &name, const char *token, const char *disabledToken, int px)
+{
+    themeHooks_.push_back([=] { b->setIcon(lineIcon(name, theme()(token), theme()(disabledToken), px)); });
+    b->setIconSize(QSize(px, px));
+}
+
+void MainWindow::bindPixmap(QLabel *l, const QString &name, const char *token, int px)
+{
+    themeHooks_.push_back([=] { l->setPixmap(linePixmap(name, theme()(token), px)); });
+    l->setFixedSize(px, px);
 }
 
 MainWindow::MainWindow()
 {
     setWindowTitle("Kaworu");
-    setWindowIcon(dot(QColor("#78CCAD")));
+    setWindowIcon(QIcon(":/icons/ram.svg"));
     if (!s_.load()) QMessageBox::warning(this, "Kaworu", "Can't read " + qs(Settings::default_path()) + ", using defaults.");
     if (s_.log_history) {
         InstanceLock probe;   // a running CLI test isn't a crash
         if (probe.acquire(nullptr)) hist_.mark_crash();
     }
+    loadTheme(s_.dark_theme);   // tokens for widgets built below; applyTheme() installs the stylesheet
 
     auto *root = new QWidget;
     root->setObjectName("root");
     auto *rv = new QVBoxLayout(root);
-    rv->setContentsMargins(18, 12, 18, 14);
-    rv->setSpacing(8);
-
-    auto *head = new QHBoxLayout;
-    auto *title = label("KAWORU", "appTitle");
-    head->addWidget(title);
-    head->addWidget(label("RAM stability test · v" KAWORU_VERSION, "muted"));
-    head->addStretch();
-    pill_ = label("Ready", "pill");
-    pill_->setAccessibleName("Test status");
-    head->addWidget(pill_);
-    themeBtn_ = new QToolButton;
-    themeBtn_->setObjectName("themeBtn");
-    themeBtn_->setToolTip("Switch dark / light theme");
-    themeBtn_->setAccessibleName("Switch theme");
-    connect(themeBtn_, &QToolButton::clicked, this, [this] { darkCheck_->toggle(); });
-    head->addWidget(themeBtn_);
-    rv->addLayout(head);
+    rv->setContentsMargins(24, 18, 24, 24);
+    rv->setSpacing(16);
 
     tabs_ = new QTabWidget;
-    tabs_->setDocumentMode(true);
     tabs_->addTab(buildTestTab(), "Testing");
     tabs_->addTab(buildAdvancedTab(), "Advanced");
     tabs_->addTab(buildSystemTab(), "System");
     tabs_->addTab(buildHistoryTab(), "History");
+    tabs_->tabBar()->hide();   // the header's segmented bar (nav_) drives it
+    rv->addWidget(buildHeader());
     connect(tabs_, &QTabWidget::currentChanged, this, [this](int i) {
-        if (QWidget *f = focusWidget()) f->clearFocus();   // KGuiX ClearFocusOnTabChange
+        nav_->setCurrentIndex(i);
+        if (QWidget *f = focusWidget(); f && f != nav_) f->clearFocus();   // KGuiX ClearFocusOnTabChange
         if (i == 3) reloadHistory();
     });
     rv->addWidget(tabs_, 1);
     setCentralWidget(root);
-    resize(1180, 820);
+    resize(1280, 900);
 
     settingsToUi();
     setWindowFlag(Qt::WindowStaysOnTopHint, s_.topmost);
@@ -190,71 +261,185 @@ MainWindow::~MainWindow()
     eng_.wait();
 }
 
+// ---------------------------------------------------------------- header
+QWidget *MainWindow::buildHeader()
+{
+    auto *w = new QWidget;
+    auto *g = new QGridLayout(w);
+    g->setContentsMargins(0, 0, 0, 0);
+    g->setHorizontalSpacing(14);
+
+    auto *brand = new QHBoxLayout;
+    brand->setSpacing(12);
+    auto *logo = new QFrame;
+    setRole(logo, "logo");
+    logo->setFixedSize(38, 38);
+    auto *ll = new QHBoxLayout(logo);
+    ll->setContentsMargins(0, 0, 0, 0);
+    auto *logoIcon = new QLabel;
+    bindPixmap(logoIcon, "ram", "accent", 20);
+    ll->addWidget(logoIcon, 0, Qt::AlignCenter);
+    brand->addWidget(logo);
+    auto *names = new QVBoxLayout;
+    names->setSpacing(1);
+    auto *title = new Caps("Kaworu");
+    setRole(title, "appTitle");
+    names->addWidget(title);
+    names->addWidget(label("RAM stability test · v" KAWORU_VERSION, "appSub"));
+    brand->addLayout(names);
+    g->addLayout(brand, 0, 0, Qt::AlignLeft | Qt::AlignVCenter);
+
+    auto *navFrame = new QFrame;
+    setRole(navFrame, "nav");
+    auto *nl = new QHBoxLayout(navFrame);
+    nl->setContentsMargins(4, 4, 4, 4);
+    nav_ = new QTabBar;
+    nav_->setDrawBase(false);
+    nav_->setExpanding(false);
+    nav_->setDocumentMode(true);
+    nav_->setUsesScrollButtons(false);
+    nav_->setAccessibleName("Sections");
+    for (int i = 0; i < tabs_->count(); i++) nav_->addTab(tabs_->tabText(i));
+    connect(nav_, &QTabBar::currentChanged, tabs_, &QTabWidget::setCurrentIndex);
+    nl->addWidget(nav_);
+    g->addWidget(navFrame, 0, 1, Qt::AlignCenter);
+
+    auto *right = new QHBoxLayout;
+    right->setSpacing(8);
+    auto *pill = new QFrame;
+    setRole(pill, "pill");
+    pill->setFixedHeight(38);
+    auto *pl = new QHBoxLayout(pill);
+    pl->setContentsMargins(14, 0, 16, 0);
+    pl->setSpacing(8);
+    pillDot_ = marker("dot", "idle");
+    pl->addWidget(pillDot_);
+    pill_ = new QLabel("Ready");
+    pill_->setAccessibleName("Test status");
+    pl->addWidget(pill_);
+    right->addWidget(pill);
+    themeBtn_ = new QToolButton;
+    setRole(themeBtn_, "iconBtn");
+    themeBtn_->setFixedSize(38, 38);
+    themeHooks_.push_back([this] {
+        const QString tip = s_.dark_theme ? "Switch to light theme" : "Switch to dark theme";
+        themeBtn_->setIcon(lineIcon(s_.dark_theme ? "sun" : "moon", theme()("secondary"), theme()("disabledText"), 16));
+        themeBtn_->setToolTip(tip);
+        themeBtn_->setAccessibleName(tip);
+    });
+    connect(themeBtn_, &QToolButton::clicked, this, [this] { darkCheck_->toggle(); });
+    right->addWidget(themeBtn_);
+    g->addLayout(right, 0, 2, Qt::AlignRight | Qt::AlignVCenter);
+    g->setColumnStretch(0, 1);
+    g->setColumnStretch(2, 1);
+    return w;
+}
+
 // ---------------------------------------------------------------- Testing tab
 QWidget *MainWindow::buildTestTab()
 {
-    auto *w = new QWidget;
-    auto *h = new QHBoxLayout(w);
-    h->setContentsMargins(0, 10, 0, 0);
-    h->setSpacing(14);
-
-    // left: memory, settings, pages, start/stop
-    auto *left = new QVBoxLayout;
-    left->setSpacing(12);
+    QFrame *memCard, *setCard, *pageCard;
     {
+        auto *v = new QVBoxLayout;
+        v->setSpacing(14);
+        auto *top = new QHBoxLayout;
+        top->setSpacing(10);
+        memTotal_ = label("-", "bigmem");
+        memTotal_->setAccessibleName("Physical memory, MB");
+        top->addWidget(memTotal_, 0, Qt::AlignBaseline);
+        top->addWidget(label("MB", "unit"), 0, Qt::AlignBaseline);
+        top->addStretch();
+        top->addWidget(label("Physical memory", "caption"), 0, Qt::AlignBaseline);
+        v->addLayout(top);
+        memBar_ = new MemoryBar;
+        v->addWidget(memBar_);
         auto *g = new QGridLayout;
         g->setHorizontalSpacing(12);
-        g->setVerticalSpacing(6);
-        memTotal_ = label("-", "value");
-        memFree_ = label("-", "value");
-        memTest_ = label("-", "value");
-        memThread_ = label("-", "value");
-        g->addWidget(label("Physical memory"), 0, 0);
-        g->addWidget(memTotal_, 0, 1, Qt::AlignRight);
-        g->addWidget(label("Available"), 1, 0);
-        g->addWidget(memFree_, 1, 1, Qt::AlignRight);
-        g->addWidget(label("Test size"), 2, 0);
-        g->addWidget(memTest_, 2, 1, Qt::AlignRight);
-        g->addWidget(label("Per thread"), 3, 0);
-        g->addWidget(memThread_, 3, 1, Qt::AlignRight);
-        lockNote_ = label("", "note");
+        g->setVerticalSpacing(12);
+        auto stat = [&](int r, int c, const QString &name, const char *swatch, QLabel *&val, QLabel **pc) {
+            auto *box = new QVBoxLayout;
+            box->setSpacing(3);
+            auto *n = new QHBoxLayout;
+            n->setSpacing(6);
+            if (swatch) n->addWidget(marker("swatch", swatch));
+            n->addWidget(label(name, "caption"));
+            n->addStretch();
+            box->addLayout(n);
+            auto *vl = new QHBoxLayout;
+            vl->setSpacing(8);
+            val = label("-", "value");
+            val->setAccessibleName(name);
+            vl->addWidget(val);
+            if (pc) vl->addWidget(*pc = label("", "pct"));
+            vl->addStretch();
+            box->addLayout(vl);
+            g->addLayout(box, r, c);
+        };
+        stat(0, 0, "Available", "accentMuted", memFree_, &memFreePct_);
+        stat(0, 1, "Test size", "accent", memTest_, &memTestPct_);
+        stat(1, 0, "Per thread", nullptr, memThread_, nullptr);
+        g->setColumnStretch(0, 1);
+        g->setColumnStretch(1, 1);
+        v->addLayout(g);
+        lockNotice_ = new ClickFrame;
+        setRole(lockNotice_, "notice");
+        lockNotice_->setAccessibleName("Memory locking unavailable: open System, Privileges");
+        lockNotice_->setToolTip("Show System → Privileges");
+        lockNotice_->onClick = [this] { tabs_->setCurrentIndex(2); };
+        auto *nl = new QHBoxLayout(lockNotice_);
+        nl->setContentsMargins(12, 9, 12, 9);
+        nl->setSpacing(8);
+        auto *warnIcon = new QLabel;
+        bindPixmap(warnIcon, "warning", "notice", 14);
+        nl->addWidget(warnIcon, 0, Qt::AlignVCenter);
+        lockNote_ = new QLabel("Memory locking unavailable: see System → Privileges");
         lockNote_->setWordWrap(true);
-        lockNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        g->addWidget(lockNote_, 4, 0, 1, 2);
-        left->addWidget(card("Memory", g));
+        nl->addWidget(lockNote_, 1);
+        v->addWidget(lockNotice_);
+        memCard = card("Memory", v);
     }
     {
         auto *g = new QGridLayout;
-        g->setHorizontalSpacing(10);
-        g->setVerticalSpacing(8);
+        g->setHorizontalSpacing(12);
+        g->setVerticalSpacing(10);
+        g->setColumnMinimumWidth(0, 150);
+        g->setColumnStretch(1, 1);
         const MemInfo mi = read_meminfo();
         sizeSpin_ = spin(1, (int)std::max<uint64_t>(1, mi.total_kb >> 10), " MB");
         sizeSpin_->setToolTip("Total memory tested across CPU threads.\nTest 95-98% of free memory for best results.");
-        autoCheck_ = new QCheckBox("Auto");
+        autoCheck_ = new ToggleSwitch("Auto");
         autoCheck_->setToolTip("Calculate the test size as a percentage of available memory,\nrounded evenly across CPU threads.");
         pctSpin_ = spin(1, 99, " %");
         pctSpin_->setToolTip(autoCheck_->toolTip());
+        pctSpin_->setAccessibleName("Auto test size percent");
         threadsSpin_ = spin(1, (int)sysconf(_SC_NPROCESSORS_ONLN));
         threadsSpin_->setToolTip("Worker threads, pinned one per physical core first, then SMT siblings.\nAt least one thread per core for best results.");
-        covCheck_ = new QCheckBox("Max coverage");
+        covCheck_ = new ToggleSwitch("Max coverage");
         covCheck_->setToolTip("Stop the test at this memory coverage.");
         covSpin_ = spin(1, 1000000, " %");
         covSpin_->setSingleStep(100);
-        durCheck_ = new QCheckBox("Max duration");
+        covSpin_->setAccessibleName("Max coverage percent");
+        durCheck_ = new ToggleSwitch("Max duration");
         durCheck_->setToolTip("Stop the test after this many minutes.");
         durSpin_ = spin(1, 1000000, " min");
-        g->addWidget(label("Test size"), 0, 0);
-        g->addWidget(sizeSpin_, 0, 1, 1, 2);
+        durSpin_->setAccessibleName("Max duration minutes");
+        auto indented = [](const QString &t, QWidget *buddy) {   // lines up with the labels of the switches
+            auto *l = label(t, "label");
+            l->setIndent(47);
+            l->setBuddy(buddy);
+            return l;
+        };
+        g->addWidget(indented("Test size", sizeSpin_), 0, 0);
+        g->addWidget(sizeSpin_, 0, 1);
         g->addWidget(autoCheck_, 1, 0);
-        g->addWidget(pctSpin_, 1, 1, 1, 2);
-        g->addWidget(label("CPU threads"), 2, 0);
-        g->addWidget(threadsSpin_, 2, 1, 1, 2);
+        g->addWidget(pctSpin_, 1, 1);
+        g->addWidget(indented("CPU threads", threadsSpin_), 2, 0);
+        g->addWidget(threadsSpin_, 2, 1);
         g->addWidget(covCheck_, 3, 0);
-        g->addWidget(covSpin_, 3, 1, 1, 2);
+        g->addWidget(covSpin_, 3, 1);
         g->addWidget(durCheck_, 4, 0);
-        g->addWidget(durSpin_, 4, 1, 1, 2);
-        g->setColumnStretch(1, 1);
-        left->addWidget(card("Settings", g));
+        g->addWidget(durSpin_, 4, 1);
+        setCard = card("Settings", g);
         for (QWidget *x : std::initializer_list<QWidget *> { sizeSpin_, autoCheck_, pctSpin_, threadsSpin_, covCheck_, covSpin_, durCheck_, durSpin_ })
             settingsWidgets_.push_back(x);
         for (QSpinBox *s : { sizeSpin_, pctSpin_, threadsSpin_, covSpin_, durSpin_ })
@@ -263,30 +448,37 @@ QWidget *MainWindow::buildTestTab()
     }
     {
         auto *v = new QVBoxLayout;
-        v->setSpacing(8);
-        auto *modes = new QHBoxLayout;
-        pageManual_ = new QRadioButton("Manual");
+        v->setSpacing(12);
+        auto *seg = new QFrame;
+        setRole(seg, "seg");
+        seg->setAccessibleName("Page size mode");
+        auto *sl = new QHBoxLayout(seg);
+        sl->setContentsMargins(3, 3, 3, 3);
+        sl->setSpacing(4);
+        pageManual_ = new SegmentButton("Manual");
         pageManual_->setToolTip("Test with one page size");
-        pageIterate_ = new QRadioButton("Iterate");
+        pageIterate_ = new SegmentButton("Iterate");
         pageIterate_->setToolTip("Cycle through the checked page sizes: memory is freed and re-allocated\nwith the next size every time the rotation coverage is reached (memtest's per-cycle rotation)");
-        modes->addWidget(pageManual_);
-        modes->addWidget(pageIterate_);
-        modes->addStretch();
-        v->addLayout(modes);
+        sl->addWidget(pageManual_);
+        sl->addWidget(pageIterate_);
+        v->addWidget(seg);
         pageCombo_ = new QComboBox;
         pageCombo_->setAccessibleName("Page size");
         v->addWidget(pageCombo_);
         pageChecksBox_ = new QWidget;
         auto *pv = new QVBoxLayout(pageChecksBox_);
         pv->setContentsMargins(0, 0, 0, 0);
+        pv->setSpacing(10);
         pageGrid_ = new QGridLayout;
         pageGrid_->setHorizontalSpacing(14);
-        pageGrid_->setVerticalSpacing(4);
+        pageGrid_->setVerticalSpacing(6);
         pv->addLayout(pageGrid_);
         auto *rot = new QHBoxLayout;
-        rot->addWidget(label("Switch every"));
+        rot->setSpacing(8);
+        rot->addWidget(label("Switch every", "label"));
         rotateSpin_ = spin(1, 1000000, " % coverage");
         rotateSpin_->setSingleStep(25);
+        rotateSpin_->setAccessibleName("Switch page size every, coverage percent");
         rot->addWidget(rotateSpin_, 1);
         auto *autoBtn = new QPushButton("Auto set");
         autoBtn->setToolTip("memtest's rotation: the current THP size and 4 KB, as root every THP size");
@@ -301,11 +493,18 @@ QWidget *MainWindow::buildTestTab()
         pageOrder_->setWordWrap(true);
         pv->addWidget(pageOrder_);
         v->addWidget(pageChecksBox_);
-        poolNote_ = label("", "note");
-        poolNote_->setWordWrap(true);
-        poolNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        v->addWidget(poolNote_);
-        auto *fix = new QHBoxLayout;
+        auto *legend = new QHBoxLayout;
+        legend->setSpacing(14);
+        legend->addLayout(legendItem("dot", "ok", "usable"));
+        legend->addLayout(legendItem("dot", "warn", "needs root"));
+        legend->addLayout(legendItem("dot", "error", "hugetlb pool empty"));
+        legend->addStretch();
+        v->addLayout(legend);
+        poolBox_ = new QWidget;
+        poolGrid_ = new QGridLayout(poolBox_);
+        poolGrid_->setContentsMargins(0, 0, 0, 0);
+        poolGrid_->setSpacing(8);
+        v->addWidget(poolBox_);
         auto *reserve = new QPushButton("Reserve hugetlb pages…");
         reserve->setToolTip("Reserve 2 MB hugetlb pages for the current test size (asks for your password via pkexec)");
         connect(reserve, &QPushButton::clicked, this, [this] {
@@ -313,10 +512,8 @@ QWidget *MainWindow::buildTestTab()
             runAsRoot("Reserve " + QString::number(pages) + " hugetlb pages of 2 MB (" + mb((double)pages * 2) + ")",
                       "echo " + QString::number(pages) + " > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages");
         });
-        fix->addWidget(reserve);
-        fix->addStretch();
-        v->addLayout(fix);
-        left->addWidget(card("Page size", v));
+        v->addWidget(reserve);
+        pageCard = card("Page size", v);
         buildPageOptions();
         for (QWidget *x : std::initializer_list<QWidget *> { pageManual_, pageIterate_, pageCombo_, pageChecksBox_, reserve })
             settingsWidgets_.push_back(x);
@@ -324,84 +521,103 @@ QWidget *MainWindow::buildTestTab()
         connect(pageCombo_, &QComboBox::currentIndexChanged, this, &MainWindow::uiToSettings);
         connect(rotateSpin_, &QSpinBox::valueChanged, this, &MainWindow::uiToSettings);
     }
-    auto *buttons = new QHBoxLayout;
+    auto *buttons = new QWidget;
+    auto *bl = new QHBoxLayout(buttons);
+    bl->setContentsMargins(0, 0, 0, 0);
+    bl->setSpacing(10);
     startBtn_ = new QPushButton("Start");
     startBtn_->setObjectName("start");
     startBtn_->setDefault(true);
+    bindIcon(startBtn_, "play", "onAccent", "dim", 14);
     stopBtn_ = new QPushButton("Stop");
     stopBtn_->setObjectName("stop");
+    bindIcon(stopBtn_, "stop", "error", "dim", 13);
     connect(startBtn_, &QPushButton::clicked, this, &MainWindow::start);
     connect(stopBtn_, &QPushButton::clicked, this, &MainWindow::stop);
-    buttons->addWidget(startBtn_, 1);
-    buttons->addWidget(stopBtn_, 1);
-    left->addLayout(buttons);
-    left->addStretch();
-    auto *leftW = new QWidget;
-    leftW->setLayout(left);
-    left->setContentsMargins(0, 0, 4, 0);
-    auto *scroll = new QScrollArea;
-    scroll->setWidget(leftW);
-    scroll->setWidgetResizable(true);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setFixedWidth(390);
-    scroll->setFrameShape(QFrame::NoFrame);
-    h->addWidget(scroll);
+    bl->addWidget(startBtn_, 1);
+    bl->addWidget(stopBtn_, 1);
+    QWidget *left = column({ memCard, setCard, pageCard, buttons }, 360);
 
     // right: status, graph, threads, log
-    auto *right = new QVBoxLayout;
-    right->setSpacing(12);
+    QFrame *statusCard;
     {
-        auto *g = new QGridLayout;
-        g->setHorizontalSpacing(18);
-        g->setVerticalSpacing(4);
+        statusCard = new QFrame;
+        setRole(statusCard, "card");
+        auto *h = new QHBoxLayout(statusCard);
+        h->setContentsMargins(20, 18, 20, 20);
+        h->setSpacing(28);
+        auto *cv = new QVBoxLayout;
+        cv->setSpacing(6);
+        cv->addWidget(new Caps("Status"));
+        cv->addSpacing(6);
+        cv->addWidget(label("Coverage", "caption"));
         covBig_ = label("0 %", "big");
         covBig_->setAccessibleName("Coverage");
-        g->addWidget(label("Coverage", "muted"), 0, 0);
-        g->addWidget(covBig_, 1, 0, 3, 1, Qt::AlignLeft | Qt::AlignTop);
-        auto stat = [&](int row, int col, const QString &name, QLabel *&val, const QString &tip = {}) {
-            auto *n = label(name, "muted");
-            val = label("-", "value");
+        covBig_->setMinimumWidth(170);
+        cv->addWidget(covBig_);
+        cv->addStretch();
+        h->addLayout(cv);
+        auto *g = new QGridLayout;
+        g->setHorizontalSpacing(18);
+        g->setVerticalSpacing(16);
+        int n = 0;
+        auto stat = [&](const QString &name, QLabel *&val, const QString &tip = {}) {
+            auto *box = new QVBoxLayout;
+            box->setSpacing(4);
+            auto *nl = label(name, "caption");
+            val = label("—", "value");
+            val->setWordWrap(true);   // values wrap instead of being cut off
+            val->setAccessibleName(name);
             val->setToolTip(tip);
-            n->setToolTip(tip);
-            g->addWidget(n, row * 2, col);
-            g->addWidget(val, row * 2 + 1, col);
+            nl->setToolTip(tip);
+            box->addWidget(nl);
+            box->addWidget(val);
+            box->addStretch();
+            g->addLayout(box, n / 4, n % 4);
+            n++;
         };
-        stat(0, 1, "Duration", durVal_);
-        stat(0, 2, "Test speed", speedVal_, "Average: coverage × test size / duration");
-        stat(0, 3, "Live rate", rateVal_, "Verified MB/s over the last half second");
-        stat(1, 1, "Max speed", maxVal_, "Highest average speed after the max speed delay (Advanced)");
-        stat(1, 2, "Error count", errVal_);
-        stat(1, 3, "Page size", pageVal_, "Page size of the test memory, and how much of it the kernel really backed with it");
-        stat(2, 1, "Next", etaVal_);
-        stat(2, 2, "Mode", modeVal_);
-        g->setColumnStretch(0, 2);
-        for (int c = 1; c <= 3; c++) g->setColumnStretch(c, 2);
-        right->addWidget(card("Status", g));
+        stat("Duration", durVal_);
+        stat("Test speed", speedVal_, "Average: coverage × test size / duration");
+        stat("Live rate", rateVal_, "Verified MB/s over the last half second");
+        stat("Max speed", maxVal_, "Highest average speed after the max speed delay (Advanced)");
+        stat("Error count", errVal_);
+        stat("Page size", pageVal_, "Page size of the test memory, and how much of it the kernel really backed with it");
+        stat("Next", etaVal_);
+        stat("Mode", modeVal_);
+        for (int c = 0; c < 4; c++) g->setColumnStretch(c, 1);
+        h->addLayout(g, 1);
     }
+    QFrame *graphCard, *threadCard, *logCard;
     {
         auto *v = new QVBoxLayout;
         graph_ = new RateGraph;
-        graph_->setMinimumHeight(170);
+        graph_->setMinimumHeight(200);
         v->addWidget(graph_);
-        right->addWidget(card("Throughput", v), 3);
+        graphCard = card("Throughput", v, label("MB/s", "caption"));
     }
     {
         auto *v = new QVBoxLayout;
         threadGrid_ = new ThreadGrid;
         v->addWidget(threadGrid_);
-        right->addWidget(card("Threads", v));
+        threadNote_ = label("", "caption");
+        threadCard = card("Threads", v, threadNote_);
     }
     {
         auto *v = new QVBoxLayout;
         logView_ = new QPlainTextEdit;
+        setRole(logView_, "console");
         logView_->setReadOnly(true);
         logView_->setMaximumBlockCount(5000);
-        logView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-        logView_->setMinimumHeight(120);
+        logView_->setMinimumHeight(150);
         logView_->setAccessibleName("Test log");
         v->addWidget(logView_);
-        auto *b = new QHBoxLayout;
+        auto *b = new QWidget;
+        auto *bh = new QHBoxLayout(b);
+        bh->setContentsMargins(0, 0, 0, 0);
+        bh->setSpacing(6);
         auto *exp = new QPushButton("Export log…");
+        setRole(exp, "small");
+        bindIcon(exp, "download", "text", "disabledText", 13);
         connect(exp, &QPushButton::clicked, this, [this] {
             QString f = QFileDialog::getSaveFileName(this, "Export test log", QDir::homePath() + "/kaworu-" +
                                                          QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + ".log");
@@ -411,28 +627,43 @@ QWidget *MainWindow::buildTestTab()
                 QMessageBox::warning(this, "Kaworu", "Can't write " + f);
         });
         auto *clr = new QPushButton("Clear");
-        connect(clr, &QPushButton::clicked, logView_, &QPlainTextEdit::clear);
-        b->addStretch();
-        b->addWidget(exp);
-        b->addWidget(clr);
-        v->addLayout(b);
-        right->addWidget(card("Log", v), 2);
+        setRole(clr, "small");
+        clr->setProperty("outline", true);
+        connect(clr, &QPushButton::clicked, this, [this] {
+            logLines_.clear();
+            logView_->clear();
+        });
+        bh->addWidget(exp);
+        bh->addWidget(clr);
+        logCard = card("Log", v, b);
     }
-    h->addLayout(right, 1);
-    return w;
+    QWidget *right = column({ statusCard, graphCard, threadCard, logCard });
+    return scrollPage(new ResponsiveRow(left, right, 900, 0, 1));
 }
 
 // ---------------------------------------------------------------- Advanced tab
 QWidget *MainWindow::buildAdvancedTab()
 {
-    auto *w = new QWidget;
-    auto *h = new QHBoxLayout(w);
-    h->setContentsMargins(0, 10, 0, 0);
-    h->setSpacing(14);
-    auto *col1 = new QVBoxLayout, *col2 = new QVBoxLayout;
+    auto row = [](const QString &text, bool first = false) {
+        auto *t = new ToggleSwitch(text, true);
+        setRole(t, "row");
+        t->setFirstRow(first);
+        return t;
+    };
+    auto rows = [](std::initializer_list<QCheckBox *> list) {
+        auto *v = new QVBoxLayout;
+        v->setSpacing(0);
+        for (QCheckBox *c : list) v->addWidget(c);
+        return v;
+    };
+    QFrame *testCard, *expCard, *memCard, *optCard;
     {
+        auto *v = new QVBoxLayout;
+        v->setSpacing(4);
         auto *g = new QGridLayout;
-        g->setVerticalSpacing(8);
+        g->setHorizontalSpacing(14);
+        g->setVerticalSpacing(10);
+        g->setColumnMinimumWidth(0, 170);
         cacheCombo_ = new QComboBox;
         for (int i = 0; i < 4; i++) {
             cacheCombo_->addItem(QStringList { "Disabled", "Write-combine", "Default", "Enabled" }[i]);
@@ -442,9 +673,10 @@ QWidget *MainWindow::buildAdvancedTab()
         rngCombo_ = new QComboBox;
         rngCombo_->addItems({ "Default", "XORWOW" });
         rngCombo_->setToolTip("The pattern generator.\n[Default] splitmix64 stream, seeded from getrandom() every pass.\n[XORWOW] Marsaglia xorwow, faster on some systems.");
-        errCheck_ = new QCheckBox("Stop on error limit");
+        errCheck_ = new ToggleSwitch("Stop on error limit");
         errCheck_->setToolTip("Stops the test when the error limit is reached.\nUp to 50 errors are logged to history.");
         errSpin_ = spin(1, 100);
+        errSpin_->setAccessibleName("Error limit");
         prioCombo_ = new QComboBox;
         prioCombo_->addItems({ "Idle", "Normal", "High", "Realtime" });
         prioCombo_->setToolTip("Scheduling of the test threads.\nIdle = SCHED_IDLE, High = nice -10 (needs CAP_SYS_NICE),\nRealtime = SCHED_RR (needs root).");
@@ -453,69 +685,104 @@ QWidget *MainWindow::buildAdvancedTab()
             m->item(3)->setEnabled(false);
             m->item(3)->setToolTip("Needs root");
         }
-        pinCheck_ = new QCheckBox("Pin threads to CPUs");
-        pinCheck_->setToolTip("One thread per physical core first, then SMT siblings; memory is placed on the thread's NUMA node.");
-        lockCheck_ = new QCheckBox("Lock test memory in RAM");
-        lockCheck_->setToolTip("mlock() the test memory so none of it is swapped out untested.\nNeeds root, CAP_IPC_LOCK or a large RLIMIT_MEMLOCK.");
-        g->addWidget(label("CPU cache"), 0, 0);
+        auto lbl = [](const QString &t, QWidget *buddy) {
+            auto *l = label(t, "label");
+            l->setBuddy(buddy);
+            return l;
+        };
+        g->addWidget(lbl("CPU cache", cacheCombo_), 0, 0);
         g->addWidget(cacheCombo_, 0, 1);
-        g->addWidget(label("RNG mode"), 1, 0);
+        g->addWidget(lbl("RNG mode", rngCombo_), 1, 0);
         g->addWidget(rngCombo_, 1, 1);
         g->addWidget(errCheck_, 2, 0);
         g->addWidget(errSpin_, 2, 1);
-        g->addWidget(label("Priority level"), 3, 0);
+        g->addWidget(lbl("Priority level", prioCombo_), 3, 0);
         g->addWidget(prioCombo_, 3, 1);
-        g->addWidget(pinCheck_, 4, 0, 1, 2);
-        g->addWidget(lockCheck_, 5, 0, 1, 2);
         g->setColumnStretch(1, 1);
-        col1->addWidget(card("Test", g));
+        v->addLayout(g);
+        v->addSpacing(12);
+        pinCheck_ = row("Pin threads to CPUs");
+        pinCheck_->setToolTip("One thread per physical core first, then SMT siblings; memory is placed on the thread's NUMA node.");
+        lockCheck_ = row("Lock test memory in RAM");
+        lockCheck_->setToolTip("mlock() the test memory so none of it is swapped out untested.\nNeeds root, CAP_IPC_LOCK or a large RLIMIT_MEMLOCK.");
+        v->addLayout(rows({ pinCheck_, lockCheck_ }));
+        testCard = card("Test", v);
     }
     {
-        auto *v = new QVBoxLayout;
-        fpuCheck_ = new QCheckBox("Stress FPU");
+        fpuCheck_ = row("Stress FPU", true);
         fpuCheck_->setToolTip("Stresses the floating point unit to increase thermals.\nMay help expose memory controller instability.");
-        beepCheck_ = new QCheckBox("Beep on error");
-        v->addWidget(fpuCheck_);
-        v->addWidget(beepCheck_);
-        col1->addWidget(card("Experimental · Sounds", v));
+        beepCheck_ = row("Beep on error");
+        expCard = card("Experimental · Sounds", rows({ fpuCheck_, beepCheck_ }), nullptr, label("BETA", "badge"));
+        for (QLabel *b : expCard->findChildren<QLabel *>()) if (b->text() == "BETA") setTone(b, "notice");
     }
     {
-        auto *v = new QVBoxLayout;
+        auto *h = new QHBoxLayout;
+        h->setSpacing(16);
         auto *t = label("Drops the page cache and compacts memory so more is free for the test and for huge pages "
-                        "(Linux counterpart of KGuiX's \"free system memory\"). Needs root.", "note");
+                        "(Linux counterpart of KGuiX's \"free system memory\").", "secondary");
         t->setWordWrap(true);
-        v->addWidget(t);
+        h->addWidget(t, 1);
         auto *b = new QPushButton("Drop caches && compact…");
+        b->setToolTip("Needs root: asks for your password via pkexec");
+        bindIcon(b, "trash", "text", "disabledText", 15);
         connect(b, &QPushButton::clicked, this, [this] {
             runAsRoot("Drop caches and compact memory", "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory");
         });
-        v->addWidget(b, 0, Qt::AlignLeft);
-        col1->addWidget(card("System memory", v));
+        h->addWidget(b, 0, Qt::AlignVCenter);
+        auto *badge = label("NEEDS ROOT", "badge");
+        setTone(badge, "warn");
+        memCard = card("System memory", h, nullptr, badge);
         settingsWidgets_.push_back(b);
     }
-    col1->addStretch();
     {
+        auto *v = new QVBoxLayout;
+        v->setSpacing(4);
         auto *g = new QGridLayout;
-        g->setVerticalSpacing(8);
+        g->setHorizontalSpacing(14);
+        g->setVerticalSpacing(10);
+        g->setColumnMinimumWidth(0, 150);
         delaySpin_ = spin(0, 1000, " %");
         delaySpin_->setToolTip("Delays recording max speed until this coverage.\nTest history is not saved until max speed is set.");
         pollSpin_ = spin(10, 1000, " ms");
         pollSpin_->setToolTip("UI refresh interval (10-1000 ms, default 150 ms)");
         pollSet_ = new QPushButton("Set");
+        pollSet_->setToolTip("Apply the refresh interval");
         connect(pollSet_, &QPushButton::clicked, this, [this] {
             poll_.setInterval(pollSpin_->value());
             uiToSettings();
         });
         connect(pollSpin_, &QSpinBox::valueChanged, this, [this](int v) { pollSet_->setEnabled(v != poll_.interval()); });
-        histCheck_ = new QCheckBox("Log test history");
+        auto *l1 = label("Max speed delay", "label");
+        l1->setBuddy(delaySpin_);
+        auto *l2 = label("Refresh interval", "label");
+        l2->setBuddy(pollSpin_);
+        g->addWidget(l1, 0, 0);
+        g->addWidget(delaySpin_, 0, 1, 1, 2);
+        g->addWidget(l2, 1, 0);
+        g->addWidget(pollSpin_, 1, 1);
+        g->addWidget(pollSet_, 1, 2);
+        g->setColumnStretch(1, 1);
+        v->addLayout(g);
+        v->addSpacing(12);
+        histCheck_ = row("Log test history");
         histCheck_->setToolTip("Saves test results to the history log. Does not affect existing history.");
-        topCheck_ = new QCheckBox("Keep window on top");
+        topCheck_ = row("Keep window on top");
         topCheck_->setToolTip("Not honoured by every Wayland compositor");
-        posCheck_ = new QCheckBox("Save window position");
-        tipCheck_ = new QCheckBox("Show tool tips");
+        posCheck_ = row("Save window position");
+        tipCheck_ = row("Show tool tips");
         tipCheck_->setToolTip("Disable to hide me.");
-        darkCheck_ = new QCheckBox("Dark theme");
+        darkCheck_ = row("Dark theme");
+        v->addLayout(rows({ histCheck_, topCheck_, posCheck_, tipCheck_, darkCheck_ }));
+        auto *div = new QFrame;
+        setRole(div, "divider");
+        div->setFixedHeight(1);
+        v->addSpacing(10);
+        v->addWidget(div);
+        v->addSpacing(10);
+        auto *foot = new QHBoxLayout;
+        foot->addWidget(label("Kaworu v" KAWORU_VERSION "  ·  clean-room Linux successor of KGuiX", "muted"), 1);
         auto *def = new QPushButton("Set defaults");
+        setRole(def, "outline");
         def->setToolTip("Reset to default settings. History is not cleared.");
         connect(def, &QPushButton::clicked, this, [this] {
             std::string geo = s_.window_geometry;
@@ -526,22 +793,10 @@ QWidget *MainWindow::buildAdvancedTab()
             poll_.setInterval((int)s_.poll_ms);
             applyTheme();
         });
-        g->addWidget(label("Max speed delay"), 0, 0);
-        g->addWidget(delaySpin_, 0, 1, 1, 2);
-        g->addWidget(label("Refresh interval"), 1, 0);
-        g->addWidget(pollSpin_, 1, 1);
-        g->addWidget(pollSet_, 1, 2);
-        int r = 2;
-        for (QCheckBox *c : { histCheck_, topCheck_, posCheck_, tipCheck_, darkCheck_ }) g->addWidget(c, r++, 0, 1, 3);
-        g->addWidget(def, r++, 0, 1, 1);
-        auto *ver = label("Kaworu v" KAWORU_VERSION "  ·  clean-room Linux successor of KGuiX", "muted");
-        g->addWidget(ver, r, 0, 1, 3);
-        g->setColumnStretch(1, 1);
-        col2->addWidget(card("Options", g));
+        foot->addWidget(def);
+        v->addLayout(foot);
+        optCard = card("Options", v);
     }
-    col2->addStretch();
-    h->addLayout(col1, 1);
-    h->addLayout(col2, 1);
     for (QComboBox *c : { cacheCombo_, rngCombo_, prioCombo_ }) connect(c, &QComboBox::currentIndexChanged, this, &MainWindow::uiToSettings);
     for (QCheckBox *c : { errCheck_, fpuCheck_, beepCheck_, pinCheck_, lockCheck_, histCheck_, topCheck_, posCheck_, tipCheck_ })
         connect(c, &QCheckBox::toggled, this, &MainWindow::uiToSettings);
@@ -552,53 +807,142 @@ QWidget *MainWindow::buildAdvancedTab()
     for (QSpinBox *s : { errSpin_, delaySpin_ }) connect(s, &QSpinBox::valueChanged, this, &MainWindow::uiToSettings);
     for (QWidget *x : std::initializer_list<QWidget *> { cacheCombo_, rngCombo_, errCheck_, errSpin_, prioCombo_, pinCheck_, lockCheck_, fpuCheck_, histCheck_ })
         settingsWidgets_.push_back(x);
-    return w;
+    return scrollPage(new ResponsiveRow(column({ testCard, expCard, memCard }), column({ optCard }), 980));
 }
 
 // ---------------------------------------------------------------- System tab
 QWidget *MainWindow::buildSystemTab()
 {
-    auto *w = new QWidget;
-    auto *h = new QHBoxLayout(w);
-    h->setContentsMargins(0, 10, 0, 0);
-    h->setSpacing(14);
-    auto *col1 = new QVBoxLayout, *col2 = new QVBoxLayout;
     const Topology t = read_topology();
+    // A collapsible sub-card: a disclosure button in the header shows/hides the body (keyboard: Tab + Space).
+    auto collapsible = [this](const QString &title, QWidget *body, QLayout *headerRight) {
+        auto *f = new QFrame;
+        setRole(f, "sub");
+        auto *v = new QVBoxLayout(f);
+        v->setContentsMargins(14, 12, 14, 14);
+        v->setSpacing(12);
+        auto *h = new QHBoxLayout;
+        auto *b = new QToolButton;
+        setRole(b, "disclosure");
+        b->setText(title);
+        b->setCheckable(true);
+        b->setChecked(true);
+        b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        b->setIconSize(QSize(14, 14));
+        b->setAccessibleName(title);
+        b->setToolTip("Show or hide " + title);
+        auto icon = [b] { b->setIcon(lineIcon(b->isChecked() ? "chevron-down" : "chevron-right", theme()("muted"), theme()("disabledText"), 14)); };
+        themeHooks_.push_back(icon);
+        connect(b, &QToolButton::toggled, body, &QWidget::setVisible);
+        connect(b, &QToolButton::toggled, b, icon);
+        h->addWidget(b);
+        h->addStretch();
+        if (headerRight) h->addLayout(headerRight);
+        v->addLayout(h);
+        v->addWidget(body);
+        return f;
+    };
+    QFrame *topoCard, *privCard, *tempCard, *dimmCard, *pagesCard;
     {
         auto *v = new QVBoxLayout;
-        topoTree_ = new QTreeWidget;
-        topoTree_->setHeaderLabels({ "Topology", "Details" });
-        topoTree_->setAccessibleName("CPU topology");
-        auto *cpu = new QTreeWidgetItem(topoTree_, { qs(t.model), QString("%1 threads · %2 cores · %3 NUMA node(s)")
-                                                                       .arg(t.cpus.size()).arg(t.physical_cores()).arg(t.nodes) });
-        std::map<int, QTreeWidgetItem *> nodes;
-        std::map<std::pair<int, int>, QTreeWidgetItem *> cores;
-        for (const Cpu &c : t.cpus) {
-            auto *&n = nodes[c.node];
-            if (!n) n = new QTreeWidgetItem(cpu, { QString("NUMA node %1").arg(c.node), "" });
-            auto *&core = cores[{ c.package_id, c.core_id }];
-            if (!core) core = new QTreeWidgetItem(n, { QString("Core %1").arg(c.core_id), "" });
-            new QTreeWidgetItem(core, { QString("CPU %1").arg(c.id), QString("%1%2").arg(c.smt_primary ? "primary" : "SMT sibling")
-                                                                         .arg(c.max_khz ? QString(" · %1 MHz max").arg(c.max_khz / 1000) : "") });
+        v->setSpacing(14);
+        auto *model = label(qs(t.model), "topoModel");
+        model->setWordWrap(true);
+        v->addWidget(model);
+        auto *pills = new QHBoxLayout;
+        pills->setSpacing(8);
+        for (const QString &p : { QString("%1 threads").arg(t.cpus.size()), QString("%1 cores").arg(t.physical_cores()),
+                                  QString("%1 NUMA node(s)").arg(t.nodes) })
+            pills->addWidget(label(p, "mpill"));
+        pills->addStretch();
+        v->addLayout(pills);
+        // node -> (package, core) -> CPUs
+        std::map<int, std::map<std::pair<int, int>, std::vector<Cpu>>> nodes;
+        for (const Cpu &c : t.cpus) nodes[c.node][{ c.package_id, c.core_id }].push_back(c);
+        for (const auto &[node, cores] : nodes) {
+            auto *body = new QWidget;
+            auto *g = new QGridLayout(body);
+            g->setContentsMargins(0, 0, 0, 0);
+            g->setSpacing(6);
+            int i = 0;
+            for (const auto &[key, cpus] : cores) {
+                const bool smt = cpus.size() > 1;
+                auto *chip = new QFrame;
+                setRole(chip, "chip");
+                chip->setProperty("smt", smt);
+                auto *ch = new QHBoxLayout(chip);
+                ch->setContentsMargins(8, 6, 8, 6);
+                ch->setSpacing(4);
+                ch->addWidget(label(QString("Core %1").arg(key.second), "chipText"));
+                ch->addStretch();
+                if (smt) ch->addWidget(label("SMT", "smtTag"));
+                QStringList tip { QString("Package %1, core %2").arg(key.first).arg(key.second) };
+                for (const Cpu &c : cpus)
+                    tip << QString("CPU %1: %2%3").arg(c.id).arg(c.smt_primary ? "primary" : "SMT sibling")
+                               .arg(c.max_khz ? QString(" · %1 MHz max").arg(c.max_khz / 1000) : "");
+                chip->setToolTip(tip.join('\n'));
+                chip->setAccessibleName(tip.join(", "));
+                g->addWidget(chip, i / 6, i % 6);
+                i++;
+            }
+            for (int c = 0; c < 6; c++) g->setColumnStretch(c, 1);
+            auto *legend = new QHBoxLayout;
+            legend->setSpacing(12);
+            legend->addLayout(legendItem("swatch", "accent", "SMT"));
+            legend->addLayout(legendItem("swatch", "noSmt", "No SMT"));
+            v->addWidget(collapsible(QString("NUMA node %1").arg(node), body, legend));
         }
-        for (auto &[k, core] : cores) core->setText(1, core->childCount() > 1 ? "SMT" : "");
-        auto *caches = new QTreeWidgetItem(topoTree_, { "Caches", "" });
-        for (const Cache &c : t.caches)
-            new QTreeWidgetItem(caches, { QString("L%1 %2").arg(c.level).arg(qs(c.type)), QString("%1 KB × %2").arg(c.size_kb).arg(c.instances) });
-        cpu->setExpanded(true);
-        caches->setExpanded(true);
-        for (auto &[k, n] : nodes) n->setExpanded(true);
-        topoTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-        v->addWidget(topoTree_);
-        col1->addWidget(card("CPU topology", v), 3);
+        auto *cb = new QWidget;
+        auto *cv = new QVBoxLayout(cb);
+        cv->setContentsMargins(22, 0, 0, 0);
+        cv->setSpacing(6);
+        for (const Cache &c : t.caches) {
+            auto *h = new QHBoxLayout;
+            h->addWidget(label(QString("L%1 %2").arg(c.level).arg(qs(c.type)), "label"));
+            h->addStretch();
+            h->addWidget(label(QString("%1 KB × %2").arg(c.size_kb).arg(c.instances), "mono"));
+            cv->addLayout(h);
+        }
+        v->addWidget(collapsible("Caches", cb, nullptr));
+        topoCard = card("CPU topology", v);
     }
     {
         auto *v = new QVBoxLayout;
-        privNote_ = label("", "note");
-        privNote_->setWordWrap(true);
-        privNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        v->addWidget(privNote_);
+        v->setSpacing(0);
+        auto addRow = [&](const QString &key, QWidget *value, bool last) {
+            auto *f = new QFrame;
+            if (!last) setRole(f, "privRow");
+            auto *h = new QHBoxLayout(f);
+            h->setContentsMargins(0, 10, 0, 10);
+            h->setSpacing(12);
+            auto *k = label(key, "privKey");
+            k->setFixedWidth(120);
+            h->addWidget(k, 0, Qt::AlignTop);
+            h->addWidget(value, 1);
+            v->addWidget(f);
+        };
+        auto *user = new QWidget;
+        auto *uh = new QHBoxLayout(user);
+        uh->setContentsMargins(0, 0, 0, 0);
+        uh->setSpacing(8);
+        privDot_ = marker("dot", "warn");
+        uh->addWidget(privDot_);
+        privUser_ = label("", "privValue");
+        uh->addWidget(privUser_);
+        uh->addStretch();
+        addRow("User", user, false);
+        privLock_ = label("", "privValue");
+        privLock_->setWordWrap(true);
+        privLock_->setTextFormat(Qt::RichText);
+        privLock_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        addRow("Memory locking", privLock_, false);
+        privSched_ = label("", "privValue");
+        privSched_->setWordWrap(true);
+        addRow("Scheduling", privSched_, true);
+        v->addSpacing(12);
         auto *b = new QPushButton("Allow memory locking…");
+        setRole(b, "primary");
+        bindIcon(b, "lock", "onAccent", "disabledText", 15);
         b->setToolTip("setcap cap_ipc_lock+ep on kaworu-gui and kaworu-cli (asks for your password via pkexec)");
         connect(b, &QPushButton::clicked, this, [this] {
             QString self = QCoreApplication::applicationFilePath(), cli = QCoreApplication::applicationDirPath() + "/kaworu-cli";
@@ -607,73 +951,116 @@ QWidget *MainWindow::buildSystemTab()
             runAsRoot("Allow Kaworu to lock test memory (takes effect after restarting Kaworu)", cmd);
         });
         v->addWidget(b, 0, Qt::AlignLeft);
-        col1->addWidget(card("Privileges", v));
+        privCard = card("Privileges", v);
     }
     {
         auto *v = new QVBoxLayout;
         sensorTable_ = new QTableWidget(0, 3);
-        sensorTable_->setHorizontalHeaderLabels({ "Sensor", "Label", "°C" });
+        sensorTable_->setHorizontalHeaderLabels({ "SENSOR", "LABEL", "°C" });
+        sensorTable_->horizontalHeaderItem(2)->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         sensorTable_->setAccessibleName("Temperatures");
+        styleTable(sensorTable_);
+        sensorTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         v->addWidget(sensorTable_);
-        col2->addWidget(card("Temperatures", v), 3);
+        tempCard = card("Temperatures", v, label("°C", "caption"));
     }
     {
         auto *v = new QVBoxLayout;
         std::string why;
         auto dimms = read_dimms(&why);
         dimmTable_ = new QTableWidget((int)dimms.size(), 5);
-        dimmTable_->setHorizontalHeaderLabels({ "Slot", "Size", "Type", "Speed", "Part" });
+        dimmTable_->setHorizontalHeaderLabels({ "SLOT", "SIZE", "TYPE", "SPEED", "PART" });
+        dimmTable_->setAccessibleName("Memory modules");
+        styleTable(dimmTable_);
         for (int i = 0; i < (int)dimms.size(); i++) {
-            const Dimm &d = dimms[i];
+            const Dimm &d = dimms[(size_t)i];
             QStringList cells { qs(d.locator), mb((double)d.size_mb), qs(d.type),
                                 QString("%1 MT/s (rated %2)").arg(d.configured_mts).arg(d.speed_mts), qs(d.manufacturer + " " + d.part) };
-            for (int c = 0; c < 5; c++) dimmTable_->setItem(i, c, new QTableWidgetItem(cells[c]));
+            for (int c = 0; c < 5; c++) {
+                auto *it = new QTableWidgetItem(cells[c]);
+                if (c == 1 || c == 3) it->setFont(mono());
+                dimmTable_->setItem(i, c, it);
+            }
         }
-        dimmNote_ = label(dimms.empty() ? qs(why) + ". Run as root to list DIMMs; DIMM temperatures (spd5118/jc42) are under Temperatures." : "", "note");
+        dimmTable_->resizeColumnsToContents();
+        fitTable(dimmTable_, 8);
+        auto *note = new QFrame;
+        setRole(note, "dashed");
+        auto *nh = new QHBoxLayout(note);
+        nh->setContentsMargins(14, 12, 14, 12);
+        nh->setSpacing(12);
+        auto *lock = new QLabel;
+        bindPixmap(lock, "lock", "muted", 18);
+        nh->addWidget(lock, 0, Qt::AlignTop);
+        dimmNote_ = label("", "secondary");
         dimmNote_->setWordWrap(true);
-        dimmNote_->setVisible(dimms.empty());
+        dimmNote_->setTextFormat(Qt::RichText);
+        dimmNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        nh->addWidget(dimmNote_, 1);
+        const QString w = qs(why), path = w.section(' ', 0, 0);
+        themeHooks_.push_back([this, w, path] {   // the DMI path in mono
+            const QString rest = path.startsWith('/') ? w.mid(path.size()).toHtmlEscaped() : " " + w.toHtmlEscaped();
+            dimmNote_->setText((path.startsWith('/') ? QString("<span style=\"font-family:'JetBrains Mono'; color:%1\">%2</span>")
+                                                           .arg(theme()("secondary").name(), path.toHtmlEscaped())
+                                                     : QString()) +
+                               rest + ". Run as root to list DIMMs; DIMM temperatures (spd5118/jc42) are under Temperatures.");
+        });
+        note->setVisible(dimms.empty());
         dimmTable_->setVisible(!dimms.empty());
         v->addWidget(dimmTable_);
-        v->addWidget(dimmNote_);
-        col2->addWidget(card("Memory modules", v));
+        v->addWidget(note);
+        dimmCard = card("Memory modules", v);
     }
     {
         auto *v = new QVBoxLayout;
         pagesTable_ = new QTableWidget(0, 3);
-        pagesTable_->setHorizontalHeaderLabels({ "Page size", "Spec", "Status" });
+        pagesTable_->setHorizontalHeaderLabels({ "PAGE SIZE", "SPEC", "STATUS" });
         pagesTable_->setAccessibleName("Page sizes");
+        styleTable(pagesTable_);
         v->addWidget(pagesTable_);
-        col2->addWidget(card("Page sizes", v), 2);
+        pagesCard = card("Page sizes", v);
     }
-    for (QTableWidget *tw : { sensorTable_, dimmTable_, pagesTable_ }) {
-        tw->verticalHeader()->hide();
-        tw->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        tw->setSelectionMode(QAbstractItemView::NoSelection);
-        tw->horizontalHeader()->setStretchLastSection(true);
-        tw->setShowGrid(false);
-    }
-    h->addLayout(col1, 1);
-    h->addLayout(col2, 1);
-    return w;
+    return scrollPage(new ResponsiveRow(column({ topoCard, privCard }), column({ tempCard, dimmCard, pagesCard }), 1000));
 }
 
 // ---------------------------------------------------------------- History tab
 QWidget *MainWindow::buildHistoryTab()
 {
-    auto *w = new QWidget;
-    auto *v = new QVBoxLayout(w);
-    v->setContentsMargins(0, 10, 0, 0);
+    auto *panel = new QFrame;
+    setRole(panel, "card");
+    auto *v = new QVBoxLayout(panel);
+    v->setContentsMargins(20, 18, 20, 20);
+    v->setSpacing(14);
+    auto *head = new QHBoxLayout;
+    head->setSpacing(12);
+    auto *tl = new QVBoxLayout;
+    tl->setSpacing(6);
+    tl->addWidget(new Caps("Test history"));
+    auto *ph = new QHBoxLayout;
+    ph->setSpacing(8);
+    auto *fileIcon = new QLabel;
+    bindPixmap(fileIcon, "file", "muted", 14);
+    ph->addWidget(fileIcon);
+    auto *path = label(qs(hist_.path()), "path");
+    path->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    path->setAccessibleName("History log file");
+    ph->addWidget(path, 1);
+    tl->addLayout(ph);
+    head->addLayout(tl, 1);
+
     histView_ = new QPlainTextEdit;
+    setRole(histView_, "console");
+    histView_->setProperty("bare", true);
     histView_->setReadOnly(true);
-    histView_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     histView_->setAccessibleName("Test history");
-    auto *b = new QHBoxLayout;
     auto *open = new QPushButton("Open log file");
+    bindIcon(open, "external", "text", "disabledText", 14);
     connect(open, &QPushButton::clicked, this, [this] {
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(qs(hist_.path()))))
             QMessageBox::warning(this, "Kaworu", "Can't open " + qs(hist_.path()));
     });
     auto *exp = new QPushButton("Export…");
+    bindIcon(exp, "download", "text", "disabledText", 14);
     connect(exp, &QPushButton::clicked, this, [this] {
         QString f = QFileDialog::getSaveFileName(this, "Export history", QDir::homePath() + "/kaworu-history.log");
         if (f.isEmpty()) return;
@@ -682,102 +1069,101 @@ QWidget *MainWindow::buildHistoryTab()
             QMessageBox::warning(this, "Kaworu", "Can't write " + f);
     });
     auto *last = new QPushButton("Remove last entry");
+    setRole(last, "outline");
     connect(last, &QPushButton::clicked, this, [this] {
         hist_.remove_last();
         reloadHistory();
     });
     auto *all = new QPushButton("Clear all");
+    setRole(all, "danger");
     connect(all, &QPushButton::clicked, this, [this] {
         if (QMessageBox::question(this, "Kaworu history", "Clear all test history?") != QMessageBox::Yes) return;
         hist_.clear();
         reloadHistory();
     });
-    b->addWidget(label(qs(hist_.path()), "muted"), 1);
-    for (QPushButton *x : { open, exp, last, all }) b->addWidget(x);
+    for (QPushButton *x : { open, exp, last, all }) head->addWidget(x, 0, Qt::AlignTop);
     settingsWidgets_.push_back(last);   // the running test's entry is the last one
     settingsWidgets_.push_back(all);
-    v->addLayout(b);
-    v->addWidget(card("", [&] {
-        auto *l = new QVBoxLayout;
-        l->addWidget(histView_);
-        return l;
-    }()), 1);
+    v->addLayout(head);
+
+    auto *body = new QFrame;
+    setRole(body, "body");
+    auto *bl = new QVBoxLayout(body);
+    bl->setContentsMargins(1, 1, 1, 1);
+    histStack_ = new QStackedWidget;
+    auto *empty = new QWidget;
+    auto *ev = new QVBoxLayout(empty);
+    ev->setSpacing(14);
+    ev->addStretch();
+    auto *tile = new QFrame;
+    setRole(tile, "emptyTile");
+    tile->setFixedSize(56, 56);
+    auto *tlay = new QHBoxLayout(tile);
+    tlay->setContentsMargins(0, 0, 0, 0);
+    auto *hi = new QLabel;
+    bindPixmap(hi, "history", "muted", 26);
+    tlay->addWidget(hi, 0, Qt::AlignCenter);
+    ev->addWidget(tile, 0, Qt::AlignHCenter);
+    auto *et = label("No history", "emptyTitle");
+    ev->addWidget(et, 0, Qt::AlignHCenter);
+    ev->addWidget(label("Finished test runs will be listed here.", "muted"), 0, Qt::AlignHCenter);
+    auto *go = new QPushButton("Go to Testing");
+    setRole(go, "primary");
+    bindIcon(go, "play", "onAccent", "disabledText", 13);
+    connect(go, &QPushButton::clicked, this, [this] { tabs_->setCurrentIndex(0); });
+    ev->addWidget(go, 0, Qt::AlignHCenter);
+    ev->addStretch();
+    histStack_->addWidget(empty);
+    histStack_->addWidget(histView_);
+    bl->addWidget(histStack_);
+    body->setMinimumHeight(360);
+    v->addWidget(body, 1);
+
+    auto *w = new QWidget;
+    auto *wl = new QVBoxLayout(w);
+    wl->setContentsMargins(0, 0, 0, 0);
+    wl->addWidget(panel);
     return w;
 }
 
 void MainWindow::reloadHistory()
 {
     QString t = qs(hist_.read());
-    histView_->setPlainText(t.trimmed().isEmpty() ? "No history" : t);
+    const bool empty = t.trimmed().isEmpty();
+    histView_->setPlainText(empty ? "No history" : t);
+    histStack_->setCurrentIndex(empty ? 0 : 1);
     histView_->verticalScrollBar()->setValue(histView_->verticalScrollBar()->maximum());   // KGuiX ScrollToBottom
 }
 
 // ---------------------------------------------------------------- theme
 void MainWindow::applyTheme()
 {
-    pal_ = s_.dark_theme ? Palette::dark() : Palette::light();
-    const Palette &p = pal_;
-    QPalette qp;
-    qp.setColor(QPalette::Window, p.bg);
-    qp.setColor(QPalette::WindowText, p.text);
-    qp.setColor(QPalette::Base, p.inner);
-    qp.setColor(QPalette::AlternateBase, p.panel);
-    qp.setColor(QPalette::Text, p.text);
-    qp.setColor(QPalette::Button, p.inner);
-    qp.setColor(QPalette::ButtonText, p.text);
-    qp.setColor(QPalette::Highlight, p.accent);
-    qp.setColor(QPalette::HighlightedText, p.bg);
-    qp.setColor(QPalette::ToolTipBase, p.panel);
-    qp.setColor(QPalette::ToolTipText, p.text);
-    qp.setColor(QPalette::PlaceholderText, p.muted);
-    qp.setColor(QPalette::Link, p.accent);
-    for (auto r : { QPalette::WindowText, QPalette::Text, QPalette::ButtonText }) qp.setColor(QPalette::Disabled, r, p.muted);
+    const QString qss = loadTheme(s_.dark_theme);
+    const Palette &t = theme();
+    QPalette qp;   // for what QSS doesn't reach: popups, selection, disabled roles
+    qp.setColor(QPalette::Window, t("bg"));
+    qp.setColor(QPalette::WindowText, t("text"));
+    qp.setColor(QPalette::Base, t("inner"));
+    qp.setColor(QPalette::AlternateBase, t("panel"));
+    qp.setColor(QPalette::Text, t("text"));
+    qp.setColor(QPalette::Button, t("button"));
+    qp.setColor(QPalette::ButtonText, t("text"));
+    qp.setColor(QPalette::Highlight, t("accent"));
+    qp.setColor(QPalette::HighlightedText, t("onAccent"));
+    qp.setColor(QPalette::ToolTipBase, t("panel"));
+    qp.setColor(QPalette::ToolTipText, t("text"));
+    qp.setColor(QPalette::PlaceholderText, t("muted"));
+    qp.setColor(QPalette::Link, t("accent"));
+    for (auto r : { QPalette::WindowText, QPalette::Text, QPalette::ButtonText }) qp.setColor(QPalette::Disabled, r, t("disabledText"));
     qApp->setPalette(qp);
-    auto c = [](const QColor &x) { return x.name(); };
-    QString qss = QString(R"(
-QWidget#root, QMainWindow { background: %1; }
-QLabel#appTitle { font-size: 17pt; font-weight: 800; color: %8; }
-QLabel#muted { color: %7; }
-QLabel#note { color: %6; font-size: 9pt; }
-QLabel#cardTitle { color: %6; font-size: 8.5pt; font-weight: 700; }
-QLabel#value { font-size: 12pt; font-weight: 600; }
-QLabel#big { font-size: 34pt; font-weight: 800; color: %8; }
-QLabel#pill { border-radius: 11px; padding: 3px 14px; font-weight: 700; background: %3; border: 1px solid %4; color: %6; }
-QLabel#pill[state="running"] { color: %8; border-color: %8; }
-QLabel#pill[state="error"] { color: %10; border-color: %10; }
-QLabel#pill[state="pass"] { color: %12; border-color: %12; }
-QLabel#pill[state="warn"] { color: %11; border-color: %11; }
-QFrame#card { background: %2; border: 1px solid %4; border-radius: 12px; }
-QTabWidget::pane { border: none; }
-QTabBar::tab { background: transparent; color: %6; padding: 8px 18px; border: none; border-bottom: 2px solid transparent; font-weight: 600; }
-QTabBar::tab:selected { color: %5; border-bottom: 2px solid %8; }
-QTabBar::tab:hover { color: %5; }
-QComboBox, QPlainTextEdit, QTreeWidget, QTableWidget { background: %3; border: 1px solid %4; border-radius: 6px; padding: 3px 6px; selection-background-color: %9; selection-color: %5; }
-QComboBox:focus { border-color: %8; }
-QSpinBox { min-height: 24px; }
-QComboBox QAbstractItemView { background: %2; border: 1px solid %4; selection-background-color: %9; }
-QPushButton, QToolButton { background: %3; border: 1px solid %4; border-radius: 6px; padding: 6px 14px; }
-QPushButton:hover, QToolButton:hover { border-color: %8; }
-QPushButton:focus { border-color: %8; }
-QPushButton:disabled { color: %7; border-color: %4; }
-QPushButton#start { background: %9; border: 1px solid %8; font-weight: 700; padding: 10px; font-size: 11pt; }
-QPushButton#start:disabled { background: %3; border-color: %4; }
-QPushButton#stop { font-weight: 700; padding: 10px; font-size: 11pt; }
-QPushButton#stop:enabled { border-color: %10; color: %10; }
-QHeaderView::section { background: %2; color: %6; border: none; border-bottom: 1px solid %4; padding: 4px; font-weight: 600; }
-QToolTip { background: %2; color: %5; border: 1px solid %4; padding: 4px; }
-QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }
-QScrollBar:vertical { background: %3; width: 10px; margin: 0; border-radius: 5px; }
-QScrollBar::handle:vertical { background: %4; border-radius: 5px; min-height: 24px; }
-QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
-)")
-                      .arg(c(p.bg), c(p.panel), c(p.inner), c(p.border), c(p.text), c(p.secondary), c(p.muted), c(p.accent),
-                           c(p.accentDim), c(p.error), c(p.warn), c(p.ok));
     qApp->setStyleSheet(qss);
-    themeBtn_->setText(s_.dark_theme ? "☀" : "☾");
-    graph_->setPalette2(p);
-    threadGrid_->setPalette2(p);
+    for (auto &hook : themeHooks_) hook();
+    logView_->clear();   // re-colour the log for this theme
+    for (const LogLine &l : logLines_) logView_->appendHtml(logHtml(l.time, l.kind, l.text));
+    graph_->update();
+    threadGrid_->update();
     refreshPageStatus();
+    if (privLock_) refreshSensors();
 }
 
 // ---------------------------------------------------------------- settings <-> UI
@@ -894,32 +1280,47 @@ void MainWindow::buildPageOptions()
     }
 }
 
+
 void MainWindow::refreshPageStatus()
 {
     if (!pageCombo_ || pageOpts_.empty()) return;
     auto now = Pages::get().options();
     if (now.size() == pageOpts_.size()) pageOpts_ = now;   // same sizes: refresh pool/usable state in place
+    const Palette &t = theme();
+    auto tone = [](const PageOption &o) { return o.usable ? "ok" : o.size.kind == PageKind::Hugetlb ? "error" : "warn"; };
+    auto colour = [&](const PageOption &o) { return o.usable ? t("ok") : o.size.kind == PageKind::Hugetlb ? t("poolEmpty") : t("warn"); };
     auto *model = qobject_cast<QStandardItemModel *>(pageCombo_->model());
-    QStringList pools;
+    int pools = 0;
     for (size_t i = 0; i < pageOpts_.size(); i++) {
         const auto &o = pageOpts_[i];
-        QColor col = o.usable ? pal_.ok : o.size.kind == PageKind::Hugetlb ? pal_.error : pal_.warn;
         QString tip = qs(o.status);
         if (model && model->item((int)i)) {
             model->item((int)i)->setEnabled(o.usable);
-            model->item((int)i)->setIcon(dot(col));
+            model->item((int)i)->setIcon(dot(colour(o)));
             model->item((int)i)->setToolTip(tip);
         }
-        pageChecks_[i]->setIcon(dot(col));
+        pageChecks_[i]->setIcon(dot(colour(o)));
         pageChecks_[i]->setToolTip(tip);
         pageChecks_[i]->setEnabled(o.usable || pageChecks_[i]->isChecked());
-        if (o.size.kind == PageKind::Hugetlb)
-            pools << QString("%1: %2 of %3 pages free").arg(qs(o.size.name())).arg(o.pool_free).arg(o.pool_total);
+        if (o.size.kind != PageKind::Hugetlb) continue;
+        if (pools == (int)poolCards_.size()) {   // one small card per hugetlb pool
+            auto *f = new QFrame;
+            setRole(f, "poolCard");
+            auto *v = new QVBoxLayout(f);
+            v->setContentsMargins(12, 9, 12, 10);
+            v->setSpacing(2);
+            auto *n = label("", "caption"), *val = label("", "mono");
+            v->addWidget(n);
+            v->addWidget(val);
+            poolGrid_->addWidget(f, pools / 2, pools % 2);
+            poolCards_.emplace_back(n, val);
+        }
+        poolCards_[(size_t)pools].first->setText(qs(o.size.name()));
+        poolCards_[(size_t)pools].second->setText(QString("%1 of %2 free").arg(o.pool_free).arg(o.pool_total));
+        poolCards_[(size_t)pools].second->setAccessibleName(qs(o.size.name()) + " hugetlb pages free of total");
+        pools++;
     }
-    poolNote_->setTextFormat(Qt::RichText);
-    poolNote_->setText(QString("<span style='color:%1'>●</span> usable &nbsp; <span style='color:%2'>●</span> needs root &nbsp; "
-                               "<span style='color:%3'>●</span> hugetlb pool empty<br>%4")
-                           .arg(pal_.ok.name(), pal_.warn.name(), pal_.error.name(), pools.join(" &nbsp;·&nbsp; ")));
+    poolBox_->setVisible(pools > 0);
     std::string err;
     auto set = Pages::get().parse(s_.page_set, &err);
     QStringList order;
@@ -930,12 +1331,41 @@ void MainWindow::refreshPageStatus()
         pagesTable_->setRowCount((int)pageOpts_.size());
         for (int i = 0; i < (int)pageOpts_.size(); i++) {
             const auto &o = pageOpts_[(size_t)i];
-            auto *n = new QTableWidgetItem(dot(o.usable ? pal_.ok : o.size.kind == PageKind::Hugetlb ? pal_.error : pal_.warn), qs(o.size.name()));
+            auto *n = new QTableWidgetItem(qs(o.size.name()));
+            n->setFont(mono());
             pagesTable_->setItem(i, 0, n);
-            pagesTable_->setItem(i, 1, new QTableWidgetItem(qs(o.size.spec())));
-            pagesTable_->setItem(i, 2, new QTableWidgetItem(qs(o.status)));
+            auto *sp = new QTableWidgetItem(qs(o.size.spec()));
+            sp->setForeground(t("muted"));
+            pagesTable_->setItem(i, 1, sp);
+            // status: the verdict before the first ':' as a coloured pill, the explanation after it muted
+            const QString st = qs(o.status), head = st.section(':', 0, 0).trimmed(), rest = st.section(':', 1).trimmed();
+            QWidget *cell = pagesTable_->cellWidget(i, 2);
+            if (!cell) {   // built once per row, then updated in place every refresh
+                pagesTable_->setItem(i, 2, new QTableWidgetItem);
+                cell = new QWidget;
+                auto *h = new QHBoxLayout(cell);
+                h->setContentsMargins(12, 0, 12, 0);
+                h->setSpacing(10);
+                auto *pill = label("", "statusPill");
+                pill->setObjectName("pill");
+                h->addWidget(pill, 0, Qt::AlignVCenter);
+                auto *r = label("", "note");
+                r->setObjectName("rest");
+                h->addWidget(r, 1, Qt::AlignVCenter);
+                pagesTable_->setCellWidget(i, 2, cell);
+            }
+            auto *pill = cell->findChild<QLabel *>("pill");
+            auto *r = cell->findChild<QLabel *>("rest");
+            pill->setText(head);
+            setTone(pill, tone(o));
+            r->setText(rest);
+            r->setToolTip(st);
+            cell->setAccessibleName(st);
+            pagesTable_->item(i, 2)->setData(Qt::AccessibleTextRole, st);
         }
-        pagesTable_->resizeColumnsToContents();
+        pagesTable_->setColumnWidth(0, 108);
+        pagesTable_->setColumnWidth(1, 72);
+        fitTable(pagesTable_, 32);   // every size, no inner scrolling
     }
 }
 
@@ -944,23 +1374,32 @@ void MainWindow::refreshSensors()
     auto temps = read_temperatures();
     sensorTable_->setRowCount((int)temps.size());
     for (int i = 0; i < (int)temps.size(); i++) {
-        sensorTable_->setItem(i, 0, new QTableWidgetItem(qs(temps[(size_t)i].chip)));
-        sensorTable_->setItem(i, 1, new QTableWidgetItem(qs(temps[(size_t)i].label)));
+        auto *chip = new QTableWidgetItem(qs(temps[(size_t)i].chip));
+        chip->setForeground(theme()("muted"));
+        sensorTable_->setItem(i, 0, chip);
+        auto *lab = new QTableWidgetItem(qs(temps[(size_t)i].label));
+        lab->setForeground(theme()("text"));
+        sensorTable_->setItem(i, 1, lab);
         auto *v = new QTableWidgetItem(QString::number(temps[(size_t)i].celsius, 'f', 1));
         v->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        v->setFont(mono());
+        v->setForeground(theme()("text"));
         sensorTable_->setItem(i, 2, v);
     }
-    sensorTable_->resizeColumnsToContents();
+    fitTable(sensorTable_, 10);
     const Privileges p = read_privileges();
-    QString lock = p.root ? "root: test memory is locked in RAM"
-                 : p.cap_ipc_lock ? "CAP_IPC_LOCK: test memory is locked in RAM"
-                 : p.memlock_cur == UINT64_MAX ? "unlimited RLIMIT_MEMLOCK: test memory is locked in RAM"
-                                               : QString("RLIMIT_MEMLOCK is %1 MB and there is no CAP_IPC_LOCK: the kernel may swap test memory out untested.")
-                                                     .arg(p.memlock_cur >> 20);
-    privNote_->setText(QString("User: %1\nMemory locking: %2\nScheduling: %3")
-                           .arg(p.root ? "root" : "unprivileged", lock, p.root || p.cap_sys_nice ? "high and realtime priority available" : "high/realtime priority need root"));
-    lockNote_->setText(p.root || p.cap_ipc_lock || p.memlock_cur == UINT64_MAX ? "Memory locking: available"
-                                                                                 : "Memory locking unavailable: see System → Privileges");
+    const bool canLock = p.root || p.cap_ipc_lock || p.memlock_cur == UINT64_MAX;
+    privUser_->setText(p.root ? "root" : "unprivileged");
+    setTone(privDot_, p.root ? "ok" : "warn");
+    privLock_->setText(p.root ? "root: test memory is locked in RAM"
+                     : p.cap_ipc_lock ? "CAP_IPC_LOCK: test memory is locked in RAM"
+                     : p.memlock_cur == UINT64_MAX ? "unlimited RLIMIT_MEMLOCK: test memory is locked in RAM"
+                                                   : QString("<span style=\"color:%2\">RLIMIT_MEMLOCK is %1 MB and there is no CAP_IPC_LOCK</span>: "
+                                                             "the kernel may swap test memory out untested.")
+                                                         .arg(p.memlock_cur >> 20).arg(theme()("warn").name()));
+    privSched_->setText(p.root || p.cap_sys_nice ? "high and realtime priority available" : "high/realtime priority need root");
+    lockNote_->setText(canLock ? "Memory locking: available" : "Memory locking unavailable: see System → Privileges");
+    lockNotice_->setVisible(!canLock);
 }
 
 // ---------------------------------------------------------------- idle updates (KGuiX BackgroundUpdater)
@@ -968,8 +1407,9 @@ void MainWindow::updateIdle()
 {
     const MemInfo mi = read_meminfo();
     const double total = (double)(mi.total_kb >> 10), avail = (double)(mi.available_kb >> 10);
-    memTotal_->setText(mb(total));
-    memFree_->setText(mb(avail) + QString("  (%1 %)").arg(total > 0 ? 100 * avail / total : 0, 0, 'f', 1));
+    memTotal_->setText(QLocale().toString(total, 'f', 0));
+    memFree_->setText(mb(avail));
+    memFreePct_->setText(QString("%1 %").arg(total > 0 ? 100 * avail / total : 0, 0, 'f', 1));
     if (running_) return;
     if (s_.size_auto) {
         QSignalBlocker b(sizeSpin_);
@@ -977,7 +1417,9 @@ void MainWindow::updateIdle()
     }
     const double size = sizeSpin_->value();
     memUsage_ = total > 0 ? 100 * size / total : 0;
-    memTest_->setText(mb(size) + QString("  (%1 %)").arg(memUsage_, 0, 'f', 1));
+    memTest_->setText(mb(size));
+    memTestPct_->setText(QString("%1 %").arg(memUsage_, 0, 'f', 1));
+    memBar_->setValues(total, size, avail);
     memThread_->setText(mb(size / std::max(1, threadsSpin_->value())));
     sizeSpin_->setEnabled(!s_.size_auto);
     pctSpin_->setEnabled(s_.size_auto);
@@ -985,10 +1427,12 @@ void MainWindow::updateIdle()
     durSpin_->setEnabled(s_.stop_on_duration);
     errSpin_->setEnabled(s_.stop_on_error);
     const bool valid = size > 0 && size < avail;
-    memTest_->setStyleSheet(valid ? "" : "color:" + pal_.error.name());
+    setTone(memTest_, valid ? "" : "error");
     startBtn_->setEnabled(valid);
     startBtn_->setToolTip(valid ? "Start the test" : "Test size must be below the available memory");
     stopBtn_->setEnabled(false);
+    threadGrid_->setIdleCount(threadsSpin_->value());
+    threadNote_->setText(QString("%1 threads").arg(threadsSpin_->value()));
     modeVal_->setText(QString("%1 · %2%3").arg(cacheCombo_->currentText(), rngCombo_->currentText(), s_.stress_fpu ? " · FPU" : ""));
 }
 
@@ -1008,15 +1452,14 @@ void MainWindow::setPill(const QString &text, const QString &state)
 {
     pill_->setText(text);
     pill_->setProperty("state", state);
-    pill_->style()->unpolish(pill_);
-    pill_->style()->polish(pill_);
+    setTone(pillDot_, state == "running" ? "accent" : state == "pass" ? "ok" : state == "warn" ? "warn" : state == "error" ? "error" : "");
 }
 
 void MainWindow::log(const QString &kind, const QString &text)
 {
-    QString color = kind == "error" ? pal_.error.name() : kind == "warn" ? pal_.warn.name() : kind == "ok" ? pal_.ok.name() : pal_.secondary.name();
-    logView_->appendHtml(QString("<span style='color:%1'>%2</span>&nbsp; <span style='color:%3'>%4</span>")
-                             .arg(pal_.muted.name(), QTime::currentTime().toString("HH:mm:ss"), color, text.toHtmlEscaped()));
+    logLines_.push_back({ QTime::currentTime().toString("HH:mm:ss"), kind, text });
+    if (logLines_.size() > 5000) logLines_.erase(logLines_.begin(), logLines_.begin() + 1000);   // matches the view's block limit
+    logView_->appendHtml(logHtml(logLines_.back().time, kind, text));
 }
 
 void MainWindow::runAsRoot(const QString &what, const QString &cmd)
@@ -1087,8 +1530,8 @@ void MainWindow::start()
                                                                                 rngCombo_->currentText(), runCfg_.stress_fpu ? ", FPU" : ""));
     if (s_.log_history) hist_.begin(runCfg_);
     setRunningUi(true);
-    setPill("Running", "running");
-    errVal_->setStyleSheet("");
+    setPill("Testing", "running");
+    setTone(errVal_, "ok");
 }
 
 void MainWindow::stop()
@@ -1137,7 +1580,7 @@ void MainWindow::tick()
     rateVal_->setText(QLocale().toString(rate, 'f', 0) + " MB/s");
     maxVal_->setText(maxSpeed_ > 0 ? QLocale().toString(maxSpeed_, 'f', 3) + " MB/s" : "-");
     errVal_->setText(QString::number(s.errors));
-    errVal_->setStyleSheet(s.errors ? "color:" + pal_.error.name() : "");
+    setTone(errVal_, s.errors ? "error" : "ok");
     QString page = qs(s.page.name());
     if (s.phases > 1) page += QString(" (%1/%2)").arg(s.phase % s.phases + 1).arg(s.phases);
     if (s.backed_percent >= 0 && s.page.kind == PageKind::Thp) page += QString(" · %1 % backed").arg(s.backed_percent, 0, 'f', 0);
@@ -1250,6 +1693,10 @@ int MainWindow::selfTest(const QString &screenshot)
     startBtn_->click();
     waitFor([&] { return eng_.snapshot().state == State::Running; }, 10000);
     waitFor([] { return false; }, 400);
+    if (!screenshot.isEmpty()) {   // the Testing tab mid-run, with a few graph samples
+        waitFor([] { return false; }, 3000);
+        grab().save(screenshot.left(screenshot.lastIndexOf('.')) + "-testing-running.png");
+    }
     check(stopBtn_->isEnabled() && !startBtn_->isEnabled() && !sizeSpin_->isEnabled(), "running: settings locked, stop enabled");
     check(!histCheck_->isEnabled() && !button("Remove last entry")->isEnabled() && !button("Clear all")->isEnabled(),
           "running: history of the running test can't be changed");
@@ -1289,7 +1736,7 @@ int MainWindow::selfTest(const QString &screenshot)
     tabs_->setCurrentIndex(0);
     resize(900, 600);
     QApplication::processEvents();
-    resize(1280, 860);
+    resize(1280, 1120);   // the size of the design references
     QApplication::processEvents();
     if (!screenshot.isEmpty()) {
         check(grab().save(screenshot), "screenshot saved to " + screenshot);

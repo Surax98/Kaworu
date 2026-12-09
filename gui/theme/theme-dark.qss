@@ -1,0 +1,49 @@
+/* Kaworu dark theme. Token lines ("@name: #rrggbb;") are read by the loader, substituted into
+   theme-base.qss and handed to the custom-painted widgets; the accent is defined once, here. */
+@accent: #4FD6B3;
+@onAccent: #06201A;
+@accentTint: #10241F;
+@accentBorder: #1F4A3F;
+@accentMuted: #2C5C50;
+@cellActive: #12352D;
+@cellActiveBorder: #1F5A4B;
+
+@bg: #0A0C10;
+@panel: #11141A;
+@panelBorder: #1E232B;
+@inner: #0D1015;
+@innerBorder: #262C37;
+@button: #161A21;
+@selected: #1C2129;
+@divider: #1A1F28;
+@rowDivider: #171B22;
+@hover: #12161D;
+@pillBorder: #222833;
+@dashed: #2A303C;
+@track: #1A1F28;
+@switchOff: #262C37;
+
+@text: #E8EBF0;
+@secondary: #C9CFDA;
+@secondary2: #9AA3B2;
+@muted: #8A93A3;
+@dim: #6B7484;
+@idleDot: #5A6272;
+@disabledText: #6B7484;
+@disabledBg: #0C0E12;
+
+@ok: #3DD68C;
+@okTint: #0F1F18;
+@okBorder: #1D3B2C;
+@warn: #F2A93B;
+@warnTint: #241A0D;
+@warnBorder: #4E3613;
+@notice: #F2C66D;
+@noticeTint: #1E1A10;
+@noticeBorder: #4A3B17;
+@error: #FF8A7C;
+@errorTint: #2A1517;
+@errorBorder: #5A2A2A;
+@poolEmpty: #FF7A66;
+
+QCheckBox::indicator:checked { image: url(:/icons/check-dark.svg); }
