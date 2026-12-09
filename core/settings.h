@@ -56,8 +56,8 @@ public:
     const std::string &path() const { return path_; }
     std::string read() const;
     void begin(const Config &c);
-    void error(uint64_t n, double elapsed_s, double coverage);   // n = error number, logs 50 then "Game Over"
-    void end(const Snapshot &s, double max_speed, double mem_usage_percent);
+    void error(uint64_t n, double elapsed_s, double coverage, double dimm_c = -1);   // n = error number, logs 50 then "Game Over"
+    void end(const Snapshot &s, double max_speed, double mem_usage_percent, const std::vector<ErrorRecord> &errors = {});
     bool remove_last();
     void clear();
     void mark_crash();   // last entry without STOPPED: the previous run died (only when no test is running)

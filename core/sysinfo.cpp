@@ -170,6 +170,28 @@ std::vector<Sensor> read_temperatures()
     return out;
 }
 
+double dimm_temperature(const std::vector<Sensor> &sensors)
+{
+    double t = -1;
+    for (const Sensor &s : sensors)
+        if (s.chip.rfind("spd5118", 0) == 0 || s.chip.rfind("jc42", 0) == 0) t = std::max(t, s.celsius);
+    return t;
+}
+
+bool read_edac(uint64_t *ce, uint64_t *ue)
+{
+    std::error_code ec;
+    bool any = false;
+    *ce = *ue = 0;
+    for (const auto &d : fs::directory_iterator("/sys/devices/system/edac/mc", ec)) {
+        if (d.path().filename().string().rfind("mc", 0) != 0) continue;
+        any = true;
+        *ce += read_u64(d.path().string() + "/ce_count");
+        *ue += read_u64(d.path().string() + "/ue_count");
+    }
+    return any;
+}
+
 // SMBIOS type 17 (Memory Device), SMBIOS 2.3 .. 3.x layout.
 std::vector<Dimm> parse_dmi_memory(const std::string &tb)
 {

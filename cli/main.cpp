@@ -49,6 +49,13 @@ static std::string num(double v, int prec = 3)
     return b;
 }
 
+static std::string hex(uint64_t v)
+{
+    char b[24];
+    snprintf(b, sizeof b, "%llx", (unsigned long long)v);
+    return b;
+}
+
 static std::string grouped(double v)   // 12,345
 {
     std::string s = std::to_string((long long)std::llround(v)), o;
@@ -217,21 +224,29 @@ int main(int argc, char **argv)
         Snapshot s = eng.snapshot();
         for (const auto &m : eng.take_messages()) note(m);
         for (const auto &e : eng.errors(seen_errors)) {
-            char b[256];
-            snprintf(b, sizeof b, "ERROR %s  thread %u  page %s  offset 0x%llx  expected %016llx  got %016llx  xor %016llx",
-                     format_duration(e.time_s).c_str(), e.thread, e.page.c_str(), (unsigned long long)e.offset,
-                     (unsigned long long)e.expected, (unsigned long long)e.actual, (unsigned long long)(e.expected ^ e.actual));
+            char b[384], hx[3][24], phys[40] = "", dimm[24] = "";
+            snprintf(hx[0], sizeof hx[0], "%016llx", (unsigned long long)e.expected);
+            snprintf(hx[1], sizeof hx[1], "%016llx", (unsigned long long)e.actual);
+            snprintf(hx[2], sizeof hx[2], "%016llx", (unsigned long long)(e.expected ^ e.actual));
+            if (e.phys) snprintf(phys, sizeof phys, "  phys 0x%llx", (unsigned long long)e.phys);
+            if (e.dimm_c >= 0) snprintf(dimm, sizeof dimm, "  DIMM %.1f °C", e.dimm_c);
+            snprintf(b, sizeof b, "ERROR %s  thread %u  page %s  offset 0x%llx  expected %s  got %s  xor %s  %s%s%s",
+                     format_duration(e.time_s).c_str(), e.thread, e.page.c_str(), (unsigned long long)e.offset, hx[0], hx[1], hx[2],
+                     e.repeatable ? "stored" : "read-only", phys, dimm);
             if (json)
-                emit("error", "\"time_s\":" + num(e.time_s) + ",\"thread\":" + std::to_string(e.thread) + ",\"page\":" + jstr(e.page) +
-                                  ",\"offset\":" + std::to_string(e.offset) + ",\"expected\":" + jstr(std::to_string(e.expected)) +
-                                  ",\"actual\":" + jstr(std::to_string(e.actual)) + ",\"coverage\":" + num(e.coverage * 100, 2));
+                emit("error", "\"time_s\":" + num(e.time_s) + ",\"thread\":" + std::to_string(e.thread) + ",\"phase\":" +
+                                  std::to_string(e.phase + 1) + ",\"page\":" + jstr(e.page) + ",\"offset\":" + std::to_string(e.offset) +
+                                  ",\"expected\":" + jstr(std::string("0x") + hx[0]) + ",\"actual\":" + jstr(std::string("0x") + hx[1]) +
+                                  ",\"xor\":" + jstr(std::string("0x") + hx[2]) + ",\"repeatable\":" + (e.repeatable ? "true" : "false") +
+                                  (e.phys ? ",\"phys\":" + jstr("0x" + hex(e.phys)) : "") +
+                                  (e.dimm_c >= 0 ? ",\"dimm_c\":" + num(e.dimm_c, 1) : "") + ",\"coverage\":" + num(e.coverage * 100, 2));
             else if (seen_errors < 100) note(b);
             seen_errors++;
         }
         if (s.errors > logged_errors) {
             if (o.s.beep_on_error && !json) { fputc('\a', stdout); fflush(stdout); }
             if (o.s.log_history)
-                for (uint64_t n = logged_errors + 1; n <= std::min<uint64_t>(s.errors, 51); n++) hist.error(n, s.elapsed_s, s.coverage);
+                for (uint64_t n = logged_errors + 1; n <= std::min<uint64_t>(s.errors, 51); n++) hist.error(n, s.elapsed_s, s.coverage, s.dimm_now_c);
             logged_errors = s.errors;
         }
         if (s.state == State::Running && s.phase != last_phase) {
@@ -271,17 +286,29 @@ int main(int argc, char **argv)
     }
     eng.wait();
     Snapshot s = eng.snapshot();
-    if (o.s.log_history) hist.end(s, max_speed, usage);
+    const auto recs = eng.errors();
+    if (o.s.log_history) hist.end(s, max_speed, usage, recs);
     const char *result = s.errors ? "FAILED" : s.reason == StopReason::Failure ? "ABORTED" : g_signals ? "STOPPED" : "PASSED";
+    const std::string summary = error_summary(recs);
     if (json)
         emit("finish", "\"result\":" + jstr(result) + ",\"reason\":" + jstr(to_string(s.reason)) + ",\"elapsed_s\":" + num(s.elapsed_s) +
-                           ",\"coverage\":" + num(s.coverage * 100, 3) + ",\"errors\":" + std::to_string(s.errors) +
-                           ",\"speed_mb_s\":" + num(s.speed_mb_s, 1) + ",\"max_speed_mb_s\":" + num(max_speed, 1) +
-                           ",\"tested_mb\":" + std::to_string(s.test_bytes >> 20));
-    else
+                           ",\"coverage\":" + num(s.coverage * 100, 3) + ",\"min_thread_coverage\":" + num(s.min_thread_coverage * 100, 3) +
+                           ",\"errors\":" + std::to_string(s.errors) + ",\"speed_mb_s\":" + num(s.speed_mb_s, 1) +
+                           ",\"max_speed_mb_s\":" + num(max_speed, 1) + ",\"tested_mb\":" + std::to_string(s.test_bytes >> 20) +
+                           (summary.empty() ? "" : ",\"summary\":" + jstr(summary)) +
+                           (s.ecc_ce >= 0 ? ",\"ecc_corrected\":" + std::to_string(s.ecc_ce) + ",\"ecc_uncorrected\":" + std::to_string(s.ecc_ue) : "") +
+                           (s.dimm_max_c >= 0 ? ",\"dimm_start_c\":" + num(s.dimm_start_c, 1) + ",\"dimm_max_c\":" + num(s.dimm_max_c, 1) +
+                                                    ",\"dimm_end_c\":" + num(s.dimm_now_c, 1) : ""));
+    else {
         printf("%s%s: %s after %s, coverage %.1f%%, %llu error(s), average %s MB/s, max %s MB/s (%s)\n", tty ? "\r\033[K" : "", result,
                to_string(s.reason), format_duration(s.elapsed_s).c_str(), s.coverage * 100, (unsigned long long)s.errors,
                grouped(s.speed_mb_s).c_str(), grouped(max_speed).c_str(), (std::to_string(s.test_bytes >> 20) + " MB test size").c_str());
+        if (!summary.empty()) printf("Errors: %s\n", summary.c_str());
+        if (s.dimm_max_c >= 0) printf("DIMM temperature: %.1f -> %.1f °C (max %.1f)\n", s.dimm_start_c, s.dimm_now_c, s.dimm_max_c);
+    }
+    if ((s.ecc_ce > 0 || s.ecc_ue > 0) && !json)
+        printf("warning: ECC corrected %lld memory error(s) and caught %lld uncorrectable one(s) during the test: the memory is not stable\n",
+               (long long)s.ecc_ce, (long long)s.ecc_ue);
     if (s.errors) return 1;
     if (s.reason == StopReason::Failure) return 3;
     return g_signals ? 130 : 0;

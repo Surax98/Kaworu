@@ -44,10 +44,13 @@ struct ThreadStats { double coverage = 0; uint64_t errors = 0; int cpu = -1; boo
 
 struct ErrorRecord {
     double time_s = 0, coverage = 0;    // coverage when found (fraction)
-    unsigned thread = 0;
+    unsigned thread = 0, phase = 0;
     uint64_t offset = 0;                // byte offset in the thread's region
     uint64_t expected = 0, actual = 0;
     std::string page;
+    bool repeatable = false;            // still wrong when re-read from DRAM: stored data is bad, not just the read
+    uint64_t phys = 0;                  // physical address, 0 = unknown (needs root)
+    double dimm_c = -1;                 // hottest DIMM sensor when found, -1 = no sensor
 };
 
 struct Snapshot {
@@ -63,6 +66,8 @@ struct Snapshot {
     double backed_percent = -1;         // share of memory on the requested page size, -1 unknown
     bool locked = false;
     double min_thread_coverage = 0;     // coverage limits apply to every thread: the slowest decides
+    double dimm_start_c = -1, dimm_max_c = -1, dimm_now_c = -1;   // hottest DIMM sensor, -1 = none
+    int64_t ecc_ce = -1, ecc_ue = -1;   // EDAC corrected / uncorrected errors since the start, -1 = no EDAC
     std::vector<ThreadStats> threads;
 };
 
@@ -94,6 +99,9 @@ uint64_t splitmix(uint64_t x);
 void fill_pattern(uint64_t *p, size_t words, uint64_t seed, uint64_t index, RngMode rng, bool streaming);
 size_t verify_pattern(const uint64_t *p, size_t words, uint64_t seed, uint64_t index, RngMode rng, size_t *first_bad,
                       uint64_t *first_actual = nullptr);
+
+// One-paragraph digest of the recorded errors: distinct locations, stored vs read, flipped bits. "" when none.
+std::string error_summary(const std::vector<ErrorRecord> &errors);
 
 // Rate over the last ~second, for live graphs. Not thread-safe; one per consumer.
 class RateMeter {

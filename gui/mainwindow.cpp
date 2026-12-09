@@ -1553,16 +1553,19 @@ void MainWindow::tick()
     }
     for (const auto &e : eng_.errors(seenErrors_)) {
         if (seenErrors_ < 200)
-            log("error", QString("ERROR thread %1 · %2 · +0x%3 · expected %4 got %5 · xor %6")
+            log("error", QString("ERROR thread %1 · %2 · +0x%3 · expected %4 got %5 · xor %6 · %7%8%9")
                              .arg(e.thread).arg(qs(e.page)).arg(e.offset, 0, 16)
                              .arg(e.expected, 16, 16, QChar('0')).arg(e.actual, 16, 16, QChar('0'))
-                             .arg(e.expected ^ e.actual, 16, 16, QChar('0')));
+                             .arg(e.expected ^ e.actual, 16, 16, QChar('0'))
+                             .arg(e.repeatable ? "stored" : "read-only")
+                             .arg(e.phys ? QString(" · phys 0x%1").arg(e.phys, 0, 16) : QString())
+                             .arg(e.dimm_c >= 0 ? QString(" · DIMM %1 °C").arg(e.dimm_c, 0, 'f', 1) : QString()));
         graph_->markError(e.time_s);
         seenErrors_++;
     }
     if (s.errors > loggedErrors_) {   // KGuiX error log: first 50, then Game Over
         for (uint64_t n = loggedErrors_ + 1; n <= std::min<uint64_t>(s.errors, 51); n++) {
-            if (s_.log_history) hist_.error(n, s.elapsed_s, s.coverage);
+            if (s_.log_history) hist_.error(n, s.elapsed_s, s.coverage, s.dimm_now_c);
             log("error", n <= 50 ? QString("Error %1: %2 (%3 %)").arg(n).arg(dur(s.elapsed_s)).arg(s.coverage * 100, 0, 'f', 0) : "Game Over ☠");
         }
         if (s_.beep_on_error) QApplication::beep();
@@ -1601,7 +1604,8 @@ void MainWindow::finished()
 {
     eng_.wait();
     const Snapshot s = eng_.snapshot();
-    if (s_.log_history) hist_.end(s, maxSpeed_, memUsage_);
+    const auto recs = eng_.errors();
+    if (s_.log_history) hist_.end(s, maxSpeed_, memUsage_, recs);
     threadGrid_->setThreads(s.threads);
     const QString verdict = s.errors ? QString("FAILED: %1 error(s)").arg(s.errors)
                           : s.reason == StopReason::Failure ? "ABORTED"
@@ -1612,6 +1616,12 @@ void MainWindow::finished()
             .arg(verdict, qs(to_string(s.reason)), dur(s.elapsed_s)).arg(s.coverage * 100, 0, 'f', 1)
             .arg(QLocale().toString(s.speed_mb_s, 'f', 0), QLocale().toString(maxSpeed_, 'f', 0))
             .arg(s.min_thread_coverage * 100, 0, 'f', 1));
+    if (const std::string sum = error_summary(recs); !sum.empty()) log("error", "Errors: " + qs(sum));
+    if (s.dimm_max_c >= 0)
+        log("info", QString("DIMM temperature: %1 → %2 °C (max %3)").arg(s.dimm_start_c, 0, 'f', 1).arg(s.dimm_now_c, 0, 'f', 1).arg(s.dimm_max_c, 0, 'f', 1));
+    if (s.ecc_ce > 0 || s.ecc_ue > 0)
+        log("warn", QString("ECC corrected %1 memory error(s) and caught %2 uncorrectable one(s) during the test: the memory is not stable")
+                        .arg(s.ecc_ce).arg(s.ecc_ue));
     setPill(s.errors ? verdict.section(':', 1).trimmed() : verdict == "PASSED" ? "Passed" : verdict == "STOPPED" ? "Stopped" : "Aborted",
             s.errors || s.reason == StopReason::Failure ? "error" : verdict == "PASSED" ? "pass" : "warn");
     setWindowTitle("Kaworu");

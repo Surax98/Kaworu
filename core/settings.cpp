@@ -177,18 +177,22 @@ void History::begin(const Config &c)
            true);
 }
 
-void History::error(uint64_t n, double elapsed_s, double)
+void History::error(uint64_t n, double elapsed_s, double, double dimm_c)
 {
-    if (n <= 50) append("    Error " + std::to_string(n) + ":\t" + format_duration(elapsed_s) + "\n");
+    char t[32] = "";
+    if (dimm_c >= 0) snprintf(t, sizeof t, "\tDIMM %.1f °C", dimm_c);
+    if (n <= 50) append("    Error " + std::to_string(n) + ":\t" + format_duration(elapsed_s) + t + "\n");
     else if (n == 51) append("    Game Over ☠\n");
 }
 
-void History::end(const Snapshot &s, double max_speed, double mem_usage_percent)
+void History::end(const Snapshot &s, double max_speed, double mem_usage_percent, const std::vector<ErrorRecord> &errors)
 {
     const bool aborted = s.reason == StopReason::Failure;
     if (max_speed == 0 && s.errors == 0 && !aborted) { append(" ► STOPPED:\tCancelled"); return; }
     char b[512];
     std::string verdict = s.errors ? std::to_string(s.errors) + (s.errors > 1 ? " Errors" : " Error") : aborted ? "ABORTED" : "** PASS **";
+    if (s.ecc_ce > 0 || s.ecc_ue > 0)
+        verdict += " (" + std::to_string(s.ecc_ce) + " ECC-corrected, " + std::to_string(s.ecc_ue) + " uncorrected)";
     snprintf(b, sizeof b, " ► STOPPED:\t%s\n    MemUsage:\t%.1f %%\n    Duration:\t%s\n    Coverage:\t%.0f %%\n    MaxSpeed:\t%.3f",
              verdict.c_str(), mem_usage_percent, format_duration(s.elapsed_s).c_str(), s.coverage * 100, max_speed);
     std::string t = b;
@@ -196,6 +200,11 @@ void History::end(const Snapshot &s, double max_speed, double mem_usage_percent)
         snprintf(b, sizeof b, "\n    MinThread:\t%.0f %%", s.min_thread_coverage * 100);
         t += b;
     }
+    if (s.dimm_max_c >= 0) {
+        snprintf(b, sizeof b, "\n    DimmTemp:\t%.1f → %.1f °C (max %.1f)", s.dimm_start_c, s.dimm_now_c, s.dimm_max_c);
+        t += b;
+    }
+    if (std::string sum = error_summary(errors); !sum.empty()) t += "\n    Summary:\t" + sum;
     append(t);
 }
 

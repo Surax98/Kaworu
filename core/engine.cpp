@@ -1,9 +1,12 @@
 #include "engine.h"
 #include "sysinfo.h"
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <mutex>
+#include <numeric>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <chrono>
 #include <cmath>
@@ -239,8 +242,15 @@ struct Engine::Impl {
     std::atomic<unsigned> testing { 0 }, phase { 0 }, unlocked { 0 };
     std::atomic<unsigned> at_limit { 0 }, phase_done { 0 };   // threads past their coverage limit / phase share
     std::atomic<double> backed { -1 }, t_start { 0 }, t_end { -1 };
+    std::atomic<double> dimm_start { -1 }, dimm_max { -1 }, dimm_now { -1 };
+    std::atomic<int64_t> ecc_ce { -1 }, ecc_ue { -1 };
+    uint64_t ecc_ce0 = 0, ecc_ue0 = 0;
+    bool edac = false;
+    int pagemap = -1;   // /proc/self/pagemap, root only (PFNs read as 0 otherwise)
     uint64_t seed_base = 0;
     InstanceLock lock;
+
+    ~Impl() { if (pagemap >= 0) close(pagemap); }
 
     mutable std::mutex mu;   // everything below
     PageSize page;
@@ -269,8 +279,10 @@ struct Engine::Impl {
     void setup_thread(unsigned t);
     void worker(unsigned t);
     void test_loop(unsigned t, Region &r, unsigned ph, PageSize pg);
-    void record(unsigned t, const uint64_t *block, size_t words, uint64_t seed, uint64_t index, size_t bad, size_t first,
-                uint64_t first_actual, uint64_t offset, const PageSize &pg);
+    void record(unsigned t, unsigned ph, const uint64_t *block, size_t words, uint64_t seed, uint64_t index, size_t bad,
+                size_t first, uint64_t first_actual, uint64_t offset, const PageSize &pg);
+    uint64_t phys_of(const void *p) const;
+    void sample();
     void run_controller();
 };
 
@@ -304,22 +316,50 @@ void Engine::Impl::setup_thread(unsigned t)
     }
 }
 
-void Engine::Impl::record(unsigned t, const uint64_t *block, size_t words, uint64_t seed, uint64_t index, size_t bad,
+uint64_t Engine::Impl::phys_of(const void *p) const
+{
+    static const uint64_t ps = (uint64_t)sysconf(_SC_PAGESIZE);
+    uint64_t ent = 0, a = (uintptr_t)p;
+    if (pagemap < 0 || pread(pagemap, &ent, sizeof ent, (off_t)(a / ps * sizeof ent)) != (ssize_t)sizeof ent || !(ent >> 63)) return 0;
+    const uint64_t pfn = ent & ((1ull << 55) - 1);
+    return pfn ? pfn * ps + a % ps : 0;
+}
+
+void Engine::Impl::sample()   // controller: DIMM temperature and EDAC counters, about once a second
+{
+    const double t = dimm_temperature(read_temperatures());
+    dimm_now = t;
+    if (t >= 0 && dimm_start < 0) dimm_start = t;
+    if (t > dimm_max) dimm_max = t;
+    uint64_t ce = 0, ue = 0;
+    if (edac && read_edac(&ce, &ue)) { ecc_ce = (int64_t)(ce - ecc_ce0); ecc_ue = (int64_t)(ue - ecc_ue0); }
+}
+
+void Engine::Impl::record(unsigned t, unsigned ph, const uint64_t *block, size_t words, uint64_t seed, uint64_t index, size_t bad,
                           size_t first, uint64_t first_actual, uint64_t offset, const PageSize &pg)
 {
     per[t].errors += bad;
     uint64_t total = errors += bad;
+    size_t room;
     {
         std::lock_guard g(mu);
-        if (errs.size() < 1000) {
-            std::vector<std::pair<size_t, uint64_t>> found;
-            size_t room = std::min<size_t>(16, 1000 - errs.size());
-            if (cfg.rng == RngMode::Xorwow) scan_t(block, words, XorwowGen(seed, index), first, found, room);
-            else scan_t(block, words, SplitGen(seed, index), first, found, room);
-            double cov = test_bytes ? (double)verified.load() / (double)test_bytes : 0;
-            for (auto &[i, e] : found)
-                errs.push_back({ elapsed(), cov, t, offset + i * 8, e, i == first ? first_actual : ((const volatile uint64_t *)block)[i], pg.name() });
+        room = errs.size() < 1000 ? std::min<size_t>(16, 1000 - errs.size()) : 0;
+    }
+    if (room) {   // scanned without the lock: a 4 MiB re-read would stall snapshots and the other threads
+        std::vector<std::pair<size_t, uint64_t>> found;
+        if (cfg.rng == RngMode::Xorwow) scan_t(block, words, XorwowGen(seed, index), first, found, room);
+        else scan_t(block, words, SplitGen(seed, index), first, found, room);
+        const double cov = test_bytes ? (double)verified.load() / (double)test_bytes : 0, when = elapsed(), dimm = dimm_now;
+        std::vector<ErrorRecord> recs;
+        for (auto &[i, e] : found) {
+            const volatile uint64_t *w = (const volatile uint64_t *)block + i;
+            const uint64_t seen = i == first ? first_actual : *w;
+            flush_lines((const void *)w, 8);   // the re-read below comes from DRAM (x86-64), not the cache the verify filled
+            const bool stored = *w != e;
+            recs.push_back({ when, cov, t, ph, offset + i * 8, e, seen, pg.name(), stored, phys_of((const void *)w), dimm });
         }
+        std::lock_guard g(mu);
+        for (auto &r : recs) if (errs.size() < 1000) errs.push_back(std::move(r));
     }
     if (cfg.error_limit && total >= cfg.error_limit) request_stop(StopReason::Errors);
 }
@@ -356,7 +396,7 @@ void Engine::Impl::test_loop(unsigned t, Region &r, unsigned ph, PageSize pg)
             size_t first = 0;
             uint64_t first_actual = 0;
             const size_t bad = verify_pattern(p, n / 8, seed, b, cfg.rng, &first, &first_actual);
-            if (bad) [[unlikely]] record(t, p, n / 8, seed, b, bad, first, first_actual, b * block, pg);
+            if (bad) [[unlikely]] record(t, ph, p, n / 8, seed, b, bad, first, first_actual, b * block, pg);
             if (cfg.stress_fpu) sink = sink + fpu_burn(n / 64);
             const uint64_t mine = per[t].verified += n;
             verified += n;
@@ -460,7 +500,8 @@ void Engine::Impl::run_controller()
         testing = cfg.threads;
         if (!stop_req) state = (int)State::Running;
         bar->arrive_and_wait();   // C
-        while (testing > 0) {
+        for (double last = now_s(); testing > 0;) {
+            if (now_s() - last >= 1) { sample(); last = now_s(); }
             if (cfg.duration_s > 0 && elapsed() >= cfg.duration_s) request_stop(StopReason::Duration);
             if (stop_req && state == (int)State::Running) state = (int)State::Stopping;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -469,6 +510,7 @@ void Engine::Impl::run_controller()
         bar->arrive_and_wait();   // D
     }
     pages.restore();
+    sample();
     t_end = now_s() - t_start;
     lock.release();
     state = (int)State::Finished;
@@ -521,6 +563,10 @@ bool Engine::start(const Config &cfg, std::string *error)
         m.msg("testing " + std::to_string(m.test_bytes >> 20) + " of the " + std::to_string(cfg.size_mb) +
               " MB asked: every thread's region is a whole number of " + std::to_string(align >> 20) +
               " MB pages; use fewer threads or leave out hugetlb:1g");
+    if (geteuid() == 0) m.pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    m.edac = read_edac(&m.ecc_ce0, &m.ecc_ue0);
+    if (m.edac) m.ecc_ce = m.ecc_ue = 0;
+    m.sample();
     const Topology topo = read_topology();
     const auto order = topo.pin_order();
     for (unsigned t = 0; t < cfg.threads; t++) {
@@ -583,6 +629,11 @@ Snapshot Engine::snapshot() const
         std::lock_guard g(m.mu);
         s.page = m.page;
     }
+    s.dimm_start_c = m.dimm_start;
+    s.dimm_max_c = m.dimm_max;
+    s.dimm_now_c = m.dimm_now;
+    s.ecc_ce = m.ecc_ce;
+    s.ecc_ue = m.ecc_ue;
     for (unsigned t = 0; t < m.cfg.threads; t++) {
         s.threads.push_back({ m.region_bytes ? (double)m.per[t].verified / (double)m.region_bytes : 0, m.per[t].errors,
                               m.per[t].cpu, m.per[t].active });
@@ -595,6 +646,32 @@ std::vector<ErrorRecord> Engine::errors(size_t from) const
 {
     std::lock_guard g(d->mu);
     return from < d->errs.size() ? std::vector<ErrorRecord>(d->errs.begin() + (long)from, d->errs.end()) : std::vector<ErrorRecord> {};
+}
+
+std::string error_summary(const std::vector<ErrorRecord> &errs)
+{
+    if (errs.empty()) return "";
+    std::set<std::tuple<unsigned, unsigned, uint64_t>> where;   // offsets point at new memory every phase
+    std::set<uint64_t> phys;
+    size_t stored = 0, bits[64] = {};
+    for (const auto &e : errs) {
+        where.insert({ e.phase, e.thread, e.offset });
+        if (e.phys) phys.insert(e.phys);
+        stored += e.repeatable;
+        for (uint64_t x = e.expected ^ e.actual; x; x &= x - 1) bits[__builtin_ctzll(x)]++;
+    }
+    std::vector<int> order(64);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bits[a] > bits[b]; });
+    std::string s = std::to_string(errs.size()) + " recorded error(s) at " + std::to_string(where.size()) + " location(s)";
+    if (!phys.empty()) s += " (" + std::to_string(phys.size()) + " physical address(es))";
+    s += "; " + std::to_string(stored) + " stored (still wrong when re-read from DRAM), " + std::to_string(errs.size() - stored) +
+         " read-only; flipped bits:";
+    for (int k = 0; k < 64 && bits[order[k]]; k++) {
+        if (k == 8) { s += " ..."; break; }
+        s += " " + std::to_string(order[k]) + " (" + std::to_string(100 * bits[order[k]] / errs.size()) + "%)";
+    }
+    return s;
 }
 
 std::vector<std::string> Engine::take_messages()

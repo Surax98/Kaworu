@@ -30,6 +30,10 @@ Topology read_topology();
 
 struct Sensor { std::string chip, label; double celsius = 0; };
 std::vector<Sensor> read_temperatures();
+double dimm_temperature(const std::vector<Sensor> &sensors);   // hottest DIMM sensor (spd5118, jc42), -1 = none
+
+// EDAC memory-controller totals (all mc*). False when no EDAC driver is loaded.
+bool read_edac(uint64_t *corrected, uint64_t *uncorrected);
 
 struct Dimm {
     std::string locator, bank, manufacturer, part, type;

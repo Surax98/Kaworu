@@ -220,7 +220,13 @@ static void t_engine_errors()
     CHECK(s.errors == 5 && s.reason == StopReason::Coverage);
     auto recs = e.errors();
     CHECK(recs.size() == 5);
-    for (auto &r : recs) CHECK(__builtin_popcountll(r.expected ^ r.actual) == 1 && r.thread == 0);
+    for (auto &r : recs) CHECK(__builtin_popcountll(r.expected ^ r.actual) == 1 && r.thread == 0 && r.phase == 0);
+#if defined(__x86_64__)
+    for (auto &r : recs) CHECK(r.repeatable);   // the flips are in memory: still wrong when re-read from DRAM
+#endif
+    std::string sum = error_summary(recs);
+    CHECK(sum.find("5 recorded error(s) at 5 location(s)") == 0);
+    CHECK(error_summary({}).empty());
 }
 
 static void t_error_limit()
@@ -283,6 +289,20 @@ static void t_history()
     h.end(failed, 0, 0);
     auto last = [&] { std::string t = h.read(); return t.substr(t.rfind(" \n\n")); };
     CHECK(last().find("ABORTED") != std::string::npos && last().find("PASS") == std::string::npos);
+    Snapshot hot;   // DIMM temperatures and ECC counts go into the entry
+    hot.elapsed_s = 1;
+    hot.coverage = 1;
+    hot.dimm_start_c = 40;
+    hot.dimm_now_c = 45;
+    hot.dimm_max_c = 50;
+    hot.ecc_ce = 2;
+    hot.ecc_ue = 0;
+    h.begin(c);
+    h.error(1, 6, 0.1, 51.5);
+    h.end(hot, 100, 1);
+    CHECK(last().find("    Error 1:\t0:00:00:06\tDIMM 51.5 °C") != std::string::npos);
+    CHECK(last().find("** PASS ** (2 ECC-corrected, 0 uncorrected)") != std::string::npos);
+    CHECK(last().find("DimmTemp:\t40.0 → 45.0 °C (max 50.0)") != std::string::npos);
     h.clear();
     CHECK(h.read().empty());
     CHECK(format_duration(90061) == "1:01:01:01");
