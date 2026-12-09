@@ -158,9 +158,9 @@ QString logHtml(const QString &time, const QString &kind, const QString &text)
 }
 
 const char *cacheTips[] = {
-    "[Disabled] Non-temporal stores and every line flushed before it is read back:\nreads and writes go to DRAM. Slowest; won't pick up cache instability.",
+    "[Disabled] Non-temporal stores and every block flushed before it is checksummed:\nreads and writes go to DRAM. Slowest; won't pick up cache instability.",
     "[Write-combine] Non-temporal (write-combining) stores, normal reads.\nCould pick up cache related write errors.",
-    "[Default] Normal stores; each block is flushed from the cache before it is verified.\nFast; could pick up cache related read/write errors.",
+    "[Default] Normal stores; each block is flushed from the cache before it is checksummed.\nFast; could pick up cache related read/write errors.",
     "[Enabled] Cache used without restriction.\nFastest; most likely to pick up cache related errors.",
 };
 }   // namespace
@@ -672,7 +672,7 @@ QWidget *MainWindow::buildAdvancedTab()
         cacheCombo_->setToolTip(QString("The CPU cache mode used in the test.\n\n") + cacheTips[0] + "\n\n" + cacheTips[1] + "\n\n" + cacheTips[2] + "\n\n" + cacheTips[3]);
         rngCombo_ = new QComboBox;
         rngCombo_->addItems({ "Default", "XORWOW" });
-        rngCombo_->setToolTip("The pattern generator.\n[Default] splitmix64 stream, seeded from getrandom() every pass.\n[XORWOW] Marsaglia xorwow, faster on some systems.");
+        rngCombo_->setToolTip("The fill generator.\n[Default] getrandom() for every 4 KiB block, as Karhu's RtlGenRandom.\n[XORWOW] Marsaglia xorwow, much faster.");
         errCheck_ = new ToggleSwitch("Stop on error limit");
         errCheck_->setToolTip("Stops the test when the error limit is reached.\nUp to 50 errors are logged to history.");
         errSpin_ = spin(1, 100);
@@ -1553,10 +1553,9 @@ void MainWindow::tick()
     }
     for (const auto &e : eng_.errors(seenErrors_)) {
         if (seenErrors_ < 200)
-            log("error", QString("ERROR thread %1 · %2 · +0x%3 · expected %4 got %5 · xor %6 · %7%8%9")
-                             .arg(e.thread).arg(qs(e.page)).arg(e.offset, 0, 16)
+            log("error", QString("ERROR thread %1 · %2 · region checksum expected %3 got %4 · %5%6%7")
+                             .arg(e.thread).arg(qs(e.page))
                              .arg(e.expected, 16, 16, QChar('0')).arg(e.actual, 16, 16, QChar('0'))
-                             .arg(e.expected ^ e.actual, 16, 16, QChar('0'))
                              .arg(e.repeatable ? "stored" : "read-only")
                              .arg(e.phys ? QString(" · phys 0x%1").arg(e.phys, 0, 16) : QString())
                              .arg(e.dimm_c >= 0 ? QString(" · DIMM %1 °C").arg(e.dimm_c, 0, 'f', 1) : QString()));

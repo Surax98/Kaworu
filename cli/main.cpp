@@ -271,9 +271,9 @@ int main(int argc, char **argv)
             snprintf(hx[2], sizeof hx[2], "%016llx", (unsigned long long)(e.expected ^ e.actual));
             if (e.phys) snprintf(phys, sizeof phys, "  phys 0x%llx", (unsigned long long)e.phys);
             if (e.dimm_c >= 0) snprintf(dimm, sizeof dimm, "  DIMM %.1f °C", e.dimm_c);
-            snprintf(b, sizeof b, "ERROR %s  thread %u  page %s  offset 0x%llx  expected %s  got %s  xor %s  %s%s%s",
-                     format_duration(e.time_s).c_str(), e.thread, e.page.c_str(), (unsigned long long)e.offset, hx[0], hx[1], hx[2],
-                     e.repeatable ? "stored" : "read-only", phys, dimm);
+            snprintf(b, sizeof b, "ERROR %s  thread %u  page %s  region checksum expected %s  got %s  %s%s%s",
+                     format_duration(e.time_s).c_str(), e.thread, e.page.c_str(), hx[0], hx[1], e.repeatable ? "stored" : "read-only",
+                     phys, dimm);
             if (json)
                 emit("error", "\"time_s\":" + num(e.time_s) + ",\"thread\":" + std::to_string(e.thread) + ",\"phase\":" +
                                   std::to_string(e.phase + 1) + ",\"page\":" + jstr(e.page) + ",\"offset\":" + std::to_string(e.offset) +
