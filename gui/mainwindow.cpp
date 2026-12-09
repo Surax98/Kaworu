@@ -549,7 +549,7 @@ QWidget *MainWindow::buildAdvancedTab()
         applyTheme();
     });
     for (QSpinBox *s : { errSpin_, delaySpin_ }) connect(s, &QSpinBox::valueChanged, this, &MainWindow::uiToSettings);
-    for (QWidget *x : std::initializer_list<QWidget *> { cacheCombo_, rngCombo_, errCheck_, errSpin_, prioCombo_, pinCheck_, lockCheck_, fpuCheck_ })
+    for (QWidget *x : std::initializer_list<QWidget *> { cacheCombo_, rngCombo_, errCheck_, errSpin_, prioCombo_, pinCheck_, lockCheck_, fpuCheck_, histCheck_ })
         settingsWidgets_.push_back(x);
     return w;
 }
@@ -693,6 +693,8 @@ QWidget *MainWindow::buildHistoryTab()
     });
     b->addWidget(label(qs(hist_.path()), "muted"), 1);
     for (QPushButton *x : { open, exp, last, all }) b->addWidget(x);
+    settingsWidgets_.push_back(last);   // the running test's entry is the last one
+    settingsWidgets_.push_back(all);
     v->addLayout(b);
     v->addWidget(card("", [&] {
         auto *l = new QVBoxLayout;
