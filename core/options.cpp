@@ -68,7 +68,7 @@ bool parse_size(const std::string &v0, Settings &s, std::string *error)
               : unit == "g" || unit == "gb" || unit == "gib"                ? n * 1024
               : unit == "t" || unit == "tb" || unit == "tib"                ? n * 1048576
                                                                             : -1;
-    if (mb < 1) { if (error) *error = "bad size '" + v0 + "' (use auto, 95%, 4096M or 16G)"; return false; }
+    if (!(mb >= 1 && mb <= (double)(UINT64_MAX >> 20))) { if (error) *error = "bad size '" + v0 + "' (use auto, 95%, 4096M or 16G)"; return false; }
     s.size_auto = false;
     s.size_mb = (uint64_t)mb;
     return true;

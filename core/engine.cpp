@@ -484,6 +484,7 @@ bool Engine::start(const Config &cfg, std::string *error)
     if (cfg.threads < 1 || cfg.threads > 4096) return fail("thread count must be 1..4096");
     if (cfg.pages.empty()) return fail("no page size selected");
     if (cfg.size_mb < 1) return fail("test size must be at least 1 MB");
+    if (cfg.size_mb > UINT64_MAX >> 20) return fail("test size too large");   // the byte count would wrap
     if (!(cfg.rotate_percent > 0)) return fail("page rotation coverage must be above 0%");
     uint64_t align = 2u << 20;
     for (const auto &p : cfg.pages) align = std::max(align, Pages::align_bytes(p));
