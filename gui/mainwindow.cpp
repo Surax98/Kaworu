@@ -160,6 +160,7 @@ MainWindow::MainWindow()
     resize(1180, 820);
 
     settingsToUi();
+    setWindowFlag(Qt::WindowStaysOnTopHint, s_.topmost);
     applyTheme();
     if (s_.save_window_pos && !s_.window_geometry.empty())
         restoreGeometry(QByteArray::fromBase64(QByteArray::fromStdString(s_.window_geometry)));
@@ -855,8 +856,8 @@ void MainWindow::uiToSettings()
     s_.save_window_pos = posCheck_->isChecked();
     s_.tooltips = tipCheck_->isChecked();
     s_.dark_theme = darkCheck_->isChecked();
-    if (s_.topmost != topCheck_->isChecked()) {
-        s_.topmost = topCheck_->isChecked();
+    s_.topmost = topCheck_->isChecked();
+    if (windowFlags().testFlag(Qt::WindowStaysOnTopHint) != s_.topmost) {   // the flag, not s_: settingsToUi already set s_
         setWindowFlag(Qt::WindowStaysOnTopHint, s_.topmost);
         show();
     }
