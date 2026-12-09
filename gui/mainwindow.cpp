@@ -1216,6 +1216,12 @@ int MainWindow::selfTest(const QString &screenshot)
         check(done, name + ": finished");
         return eng_.snapshot();
     };
+    auto button = [&](const QString &text) {
+        for (QPushButton *b : findChildren<QPushButton *>()) if (b->text() == text) return b;
+        return (QPushButton *)nullptr;
+    };
+    auto onTop = [&] { return windowFlags().testFlag(Qt::WindowStaysOnTopHint); };
+    check(onTop() == s_.topmost, "keep on top: saved setting applied at startup");
     show();
     QApplication::processEvents();
     for (int i = 0; i < tabs_->count(); i++) {
@@ -1242,6 +1248,8 @@ int MainWindow::selfTest(const QString &screenshot)
     waitFor([&] { return eng_.snapshot().state == State::Running; }, 10000);
     waitFor([] { return false; }, 400);
     check(stopBtn_->isEnabled() && !startBtn_->isEnabled() && !sizeSpin_->isEnabled(), "running: settings locked, stop enabled");
+    check(!histCheck_->isEnabled() && !button("Remove last entry")->isEnabled() && !button("Clear all")->isEnabled(),
+          "running: history of the running test can't be changed");
     stopBtn_->click();
     check(waitFor([&] { return !running_; }, 10000), "stop: finished");
     check(eng_.snapshot().reason == StopReason::User && pill_->text() == "Stopped", "stop: stopped by user");
@@ -1293,5 +1301,26 @@ int MainWindow::selfTest(const QString &screenshot)
         }
         tabs_->setCurrentIndex(0);
     }
+
+    topCheck_->setChecked(true);
+    check(onTop(), "keep on top: on");
+    button("Set defaults")->click();
+    QApplication::processEvents();
+    check(!topCheck_->isChecked() && !onTop(), "set defaults: keep on top off");
+
+    // a run that ends between two UI polls must still get its result in the history when the window closes
+    autoCheck_->setChecked(false);
+    sizeSpin_->setValue(64);
+    threadsSpin_->setValue(std::min(4, threadsSpin_->maximum()));
+    lockCheck_->setChecked(false);
+    covCheck_->setChecked(true);
+    covSpin_->setValue(100);
+    startBtn_->click();
+    check(running_, "close race: started");
+    QElapsedTimer t;
+    t.start();
+    while (eng_.running() && t.elapsed() < 60000) QThread::msleep(5);   // no event processing: tick() misses the end
+    close();
+    check(qs(hist_.read()).section(" \n\n", -1).contains("STOPPED"), "close right after the end: result in history");
     return fails;
 }

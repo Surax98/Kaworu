@@ -114,7 +114,8 @@ static void t_cli_args()
     // errors
     for (auto bad : std::vector<std::vector<std::string>> {
              { "--bogus" }, { "-t" }, { "-t", "0" }, { "-m", "abc" }, { "-m", "150%" }, { "--cache", "x" },
-             { "-d", "5x" }, { "-c", "-1" }, { "--fpu=1" }, { "--rotate-every", "0" } }) {
+             { "-d", "5x" }, { "-c", "-1" }, { "--fpu=1" }, { "--rotate-every", "0" }, { "-m", "1e30M" },
+             { "-m", "17592186044480M" } }) {
         p(bad);
         CHECK(!err.empty());
     }
@@ -309,6 +310,10 @@ static void t_settings()
     c.error_limit = 1000;
     c.clamp();
     CHECK(c.size_percent == 99 && c.poll_ms == 10 && c.error_limit == 100);
+    c.error_limit = 0;   // 0 would mean "off" to the engine although stop_on_error is set
+    c.coverage_limit = 0;
+    c.clamp();
+    CHECK(c.error_limit == 1 && c.coverage_limit == 1);
     Settings d;   // auto size rounds to the thread count (KGuiX)
     d.threads = 3;
     if (d.resolved_threads() == 3) CHECK(d.resolved_size_mb(1000) == 948);
@@ -389,6 +394,7 @@ static void t_stop_and_restart()
     s = run(other, c);   // lock released
     CHECK(s.reason == StopReason::Coverage);
     CHECK(!e.start(Config { .size_mb = 0 }, &err) && !err.empty());
+    CHECK(!e.start(Config { .size_mb = (1ull << 44) + 64 }, &err) && !err.empty());   // bytes overflow 64 bits
 }
 
 int main(int argc, char **argv)
