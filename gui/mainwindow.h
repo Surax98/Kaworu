@@ -29,6 +29,7 @@ public:
     MainWindow();
     ~MainWindow() override;
     int selfTest(const QString &screenshot);   // scripted start/stop/iterate/error cycles; 0 = all good
+    void closeBySignal();   // SIGTERM/SIGHUP/SIGINT: stop the test, write its result, quit without asking
 
 protected:
     void closeEvent(QCloseEvent *e) override;
@@ -66,7 +67,7 @@ private:
     kaworu::RateMeter rate_;
     kaworu::Config runCfg_;
     QTimer poll_, saveTimer_, slowTimer_;
-    bool loading_ = false, running_ = false;
+    bool loading_ = false, running_ = false, signalled_ = false;
     double maxSpeed_ = 0, lastGraphT_ = -1, memUsage_ = 0;
     size_t seenErrors_ = 0;
     uint64_t loggedErrors_ = 0;

@@ -1620,9 +1620,16 @@ void MainWindow::finished()
     if (QGuiApplication::platformName() != "wayland") activateWindow();   // KGuiX raises the window when a test ends; Wayland forbids it
 }
 
+void MainWindow::closeBySignal()
+{
+    signalled_ = true;
+    close();
+    QCoreApplication::quit();
+}
+
 void MainWindow::closeEvent(QCloseEvent *e)
 {
-    if (eng_.running() &&
+    if (eng_.running() && !signalled_ &&
         QMessageBox::question(this, "RAM test is running", "Stop the test and close?", QMessageBox::Ok | QMessageBox::Cancel) != QMessageBox::Ok) {
         e->ignore();
         return;
