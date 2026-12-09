@@ -62,6 +62,7 @@ struct Snapshot {
     unsigned phase = 0, phases = 1;
     double backed_percent = -1;         // share of memory on the requested page size, -1 unknown
     bool locked = false;
+    double min_thread_coverage = 0;     // coverage limits apply to every thread: the slowest decides
     std::vector<ThreadStats> threads;
 };
 

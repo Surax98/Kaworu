@@ -194,9 +194,8 @@ static void t_engine_clean()
     CHECK(s.state == State::Finished && s.reason == StopReason::Coverage);
     CHECK(s.errors == 0 && s.coverage >= 3.0 && s.test_bytes == 128ull << 20);
     CHECK(s.threads.size() == 4 && s.speed_mb_s > 0);
-    double sum = 0;
-    for (auto &t : s.threads) sum += t.coverage;
-    CHECK(sum / 4 >= 2.9);
+    for (auto &t : s.threads) CHECK(t.coverage >= 3.0);   // the limit holds for every thread, not on average
+    CHECK(s.min_thread_coverage >= 3.0);
 }
 
 static void t_tail_block()   // 6 MB region = one 4 MB block + a 2 MB tail: all of it must be verified

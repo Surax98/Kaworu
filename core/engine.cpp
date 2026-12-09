@@ -218,6 +218,7 @@ struct PerThread {
     std::atomic<uint64_t> verified { 0 }, errors { 0 };
     std::atomic<int> cpu { -1 };
     std::atomic<bool> active { false };
+    bool reached = false;   // this thread's own coverage limit; touched by its worker only
 };
 }   // namespace
 
@@ -234,8 +235,9 @@ struct Engine::Impl {
 
     std::atomic<int> state { (int)State::Idle }, reason { (int)StopReason::None };
     std::atomic<bool> stop_req { false }, finished { false };
-    std::atomic<uint64_t> verified { 0 }, phase_verified { 0 }, errors { 0 };
+    std::atomic<uint64_t> verified { 0 }, errors { 0 };
     std::atomic<unsigned> testing { 0 }, phase { 0 }, unlocked { 0 };
+    std::atomic<unsigned> at_limit { 0 }, phase_done { 0 };   // threads past their coverage limit / phase share
     std::atomic<double> backed { -1 }, t_start { 0 }, t_end { -1 };
     uint64_t seed_base = 0;
     InstanceLock lock;
@@ -329,12 +331,16 @@ void Engine::Impl::test_loop(unsigned t, Region &r, unsigned ph, PageSize pg)
     const bool stream = cfg.cache == CacheMode::WriteCombine || cfg.cache == CacheMode::Disabled;
     const bool flush = cfg.cache == CacheMode::Default || cfg.cache == CacheMode::Disabled;
     const bool rotate = cfg.pages.size() > 1;
-    const uint64_t cov_limit = cfg.coverage_limit > 0 ? (uint64_t)(cfg.coverage_limit / 100.0 * (double)test_bytes) : 0;
+    // Limits are per thread: with an aggregate, fast threads (P-cores, lone SMT threads) would cover for slow ones.
+    const uint64_t cov_limit = cfg.coverage_limit > 0 ? (uint64_t)(cfg.coverage_limit / 100.0 * (double)r.len) : 0;
+    const uint64_t phase_share = phase_target / cfg.threads;
+    uint64_t in_phase = 0;
+    bool phase_reached = false;
     volatile double sink = 0;
     for (uint64_t pass = 0;; pass++) {
         const uint64_t seed = cfg.rng == RngMode::Default ? random_u64() : splitmix(seed_base + ((uint64_t)t << 40) + ((uint64_t)ph << 24) + pass);
         for (size_t b = 0; b < nblocks; b++) {
-            if (stop_req || (rotate && phase_verified >= phase_target)) return;
+            if (stop_req || (rotate && phase_done == cfg.threads)) return;
             fill_pattern((uint64_t *)(r.ptr + b * block), len(b) / 8, seed, b, cfg.rng, stream);
         }
         if (cfg.inject_errors && t == 0 && ph == 0 && pass == 0) {
@@ -352,11 +358,15 @@ void Engine::Impl::test_loop(unsigned t, Region &r, unsigned ph, PageSize pg)
             const size_t bad = verify_pattern(p, n / 8, seed, b, cfg.rng, &first, &first_actual);
             if (bad) [[unlikely]] record(t, p, n / 8, seed, b, bad, first, first_actual, b * block, pg);
             if (cfg.stress_fpu) sink = sink + fpu_burn(n / 64);
-            per[t].verified += n;
-            uint64_t total = verified += n;
-            uint64_t in_phase = phase_verified += n;
-            if (cov_limit && total >= cov_limit) request_stop(StopReason::Coverage);
-            if (rotate && in_phase >= phase_target) return;
+            const uint64_t mine = per[t].verified += n;
+            verified += n;
+            in_phase += n;
+            if (cov_limit && !per[t].reached && mine >= cov_limit) {   // this thread is done; it keeps testing until all are
+                per[t].reached = true;
+                if (++at_limit == cfg.threads) request_stop(StopReason::Coverage);
+            }
+            if (rotate && !phase_reached && in_phase >= phase_share) { phase_reached = true; phase_done++; }
+            if (rotate && phase_done == cfg.threads) return;
         }
     }
 }
@@ -413,7 +423,7 @@ void Engine::Impl::run_controller()
             }
             nr_before = pg.kind == PageKind::Thp && pg.kb != 2048 ? pages.nr_anon(pg.kb) : -1;
             phase = ph;
-            phase_verified = 0;
+            phase_done = 0;
             unlocked = 0;
             backed = -1;
             state = (int)State::Allocating;
@@ -569,9 +579,11 @@ Snapshot Engine::snapshot() const
         std::lock_guard g(m.mu);
         s.page = m.page;
     }
-    for (unsigned t = 0; t < m.cfg.threads; t++)
+    for (unsigned t = 0; t < m.cfg.threads; t++) {
         s.threads.push_back({ m.region_bytes ? (double)m.per[t].verified / (double)m.region_bytes : 0, m.per[t].errors,
                               m.per[t].cpu, m.per[t].active });
+        s.min_thread_coverage = t ? std::min(s.min_thread_coverage, s.threads.back().coverage) : s.threads.back().coverage;
+    }
     return s;
 }
 

@@ -1586,7 +1586,7 @@ void MainWindow::tick()
     if (s.backed_percent >= 0 && s.page.kind == PageKind::Thp) page += QString(" · %1 % backed").arg(s.backed_percent, 0, 'f', 0);
     pageVal_->setText(s.state == State::Allocating ? "allocating…" : page);
     if (s.speed_mb_s > 0) {
-        double fin = finish_s(s.coverage, runCfg_.coverage_limit, runCfg_.size_mb, s.speed_mb_s);
+        double fin = finish_s(s.min_thread_coverage, runCfg_.coverage_limit, runCfg_.size_mb, s.speed_mb_s);   // the slowest thread decides
         double next = next_full_coverage_s(s.coverage, runCfg_.size_mb, s.speed_mb_s);
         etaVal_->setText(fin >= 0 ? "finished in " + dur(fin) : QString("%1 % in %2").arg(std::floor(s.coverage + 1) * 100, 0, 'f', 0).arg(dur(next)));
         setWindowTitle(fin >= 0 ? "Kaworu · finished in " + dur(fin) : QString("Kaworu · %1 %").arg(s.coverage * 100, 0, 'f', 0));
@@ -1608,9 +1608,10 @@ void MainWindow::finished()
                           : s.reason == StopReason::User    ? "STOPPED"
                                                             : "PASSED";
     log(s.errors || s.reason == StopReason::Failure ? "error" : "ok",
-        QString("%1 · %2 after %3 · coverage %4 % · average %5 MB/s · max %6 MB/s")
+        QString("%1 · %2 after %3 · coverage %4 % (slowest thread %7 %) · average %5 MB/s · max %6 MB/s")
             .arg(verdict, qs(to_string(s.reason)), dur(s.elapsed_s)).arg(s.coverage * 100, 0, 'f', 1)
-            .arg(QLocale().toString(s.speed_mb_s, 'f', 0), QLocale().toString(maxSpeed_, 'f', 0)));
+            .arg(QLocale().toString(s.speed_mb_s, 'f', 0), QLocale().toString(maxSpeed_, 'f', 0))
+            .arg(s.min_thread_coverage * 100, 0, 'f', 1));
     setPill(s.errors ? verdict.section(':', 1).trimmed() : verdict == "PASSED" ? "Passed" : verdict == "STOPPED" ? "Stopped" : "Aborted",
             s.errors || s.reason == StopReason::Failure ? "error" : verdict == "PASSED" ? "pass" : "warn");
     setWindowTitle("Kaworu");
@@ -1730,7 +1731,7 @@ int MainWindow::selfTest(const QString &screenshot)
     check(logView_->toPlainText().contains("Error 1:") && pill_->property("state").toString() == "error", "error run: error logged and shown");
     check(qs(hist_.read()).contains("Error 1:"), "error run: in history");
     const QString lastEntry = qs(hist_.read()).section(" \n\n", -1);
-    check(lastEntry.contains(QRegularExpression(R"(MaxSpeed:\t[0-9]+\.[0-9]{3}$)")), "history numbers use '.' in any locale");
+    check(lastEntry.contains(QRegularExpression(R"(MaxSpeed:\t[0-9]+\.[0-9]{3}(\n|$))")), "history numbers use '.' in any locale");
 
     for (int i = 0; i < 2; i++) {
         darkCheck_->toggle();

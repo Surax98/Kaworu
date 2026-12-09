@@ -191,7 +191,12 @@ void History::end(const Snapshot &s, double max_speed, double mem_usage_percent)
     std::string verdict = s.errors ? std::to_string(s.errors) + (s.errors > 1 ? " Errors" : " Error") : aborted ? "ABORTED" : "** PASS **";
     snprintf(b, sizeof b, " ► STOPPED:\t%s\n    MemUsage:\t%.1f %%\n    Duration:\t%s\n    Coverage:\t%.0f %%\n    MaxSpeed:\t%.3f",
              verdict.c_str(), mem_usage_percent, format_duration(s.elapsed_s).c_str(), s.coverage * 100, max_speed);
-    append(b);
+    std::string t = b;
+    if (s.threads.size() > 1) {
+        snprintf(b, sizeof b, "\n    MinThread:\t%.0f %%", s.min_thread_coverage * 100);
+        t += b;
+    }
+    append(t);
 }
 
 bool History::remove_last()
