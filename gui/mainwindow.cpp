@@ -1181,7 +1181,7 @@ void MainWindow::closeEvent(QCloseEvent *e)
         e->ignore();
         return;
     }
-    if (eng_.running()) {
+    if (running_) {   // not eng_.running(): the engine may have ended since the last tick, unreported
         eng_.stop();
         eng_.wait();
         finished();
