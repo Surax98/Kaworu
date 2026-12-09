@@ -4,12 +4,11 @@
 #include <atomic>
 #include <barrier>
 #include <mutex>
-#include <numeric>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <chrono>
 #include <cmath>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <pthread.h>
@@ -20,6 +19,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #if defined(__x86_64__)
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 
@@ -48,114 +48,190 @@ const char *to_string(StopReason r)
     return n[(int)r];
 }
 
-// ---------------------------------------------------------------- patterns
-static inline uint64_t mix64(uint64_t z)
-{
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-    return z ^ (z >> 31);
-}
-uint64_t splitmix(uint64_t x) { return mix64(x + 0x9e3779b97f4a7c15ull); }
-
+// ---------------------------------------------------------------- Karhu RAM Test operations
+// A mirror of ramtest.dll (Karhu RAM Test, as shipped with KGuiX 2.1.4.1): same pass structure, checksum,
+// transforms, coverage credit and FPU load. See docs/how-it-works.md §5.
 namespace {
-struct SplitGen {   // splitmix64 stream: every word independent, cheap to regenerate
-    uint64_t s;
-    SplitGen(uint64_t seed, uint64_t index) : s(seed ^ splitmix(index)) {}
-    uint64_t next() { return mix64(s += 0x9e3779b97f4a7c15ull); }
-};
-struct XorwowGen {  // Marsaglia xorwow, 2 outputs per word
-    uint32_t x, y, z, w, v, d;
-    XorwowGen(uint64_t seed, uint64_t index)
-    {
-        uint64_t a = splitmix(seed ^ splitmix(index)), b = splitmix(a);
-        x = (uint32_t)a | 1; y = (uint32_t)(a >> 32); z = (uint32_t)b; w = (uint32_t)(b >> 32); v = (uint32_t)splitmix(b);
-        d = 6615241u + (uint32_t)index;
-    }
-    uint32_t next32()
-    {
-        uint32_t t = x ^ (x >> 2);
-        x = y; y = z; z = w; w = v;
-        v = (v ^ (v << 4)) ^ (t ^ (t << 1));
-        return v + (d += 362437u);
-    }
-    uint64_t next() { uint64_t hi = next32(); return hi << 32 | next32(); }
-};
+constexpr size_t kBlock = 4096;                  // ramtest.dll: GetSystemInfo().dwPageSize
+constexpr double kRoundCredit = 0.125 * 0.075;   // coverage per round, as a share of the thread's own region
 
-template <class G> void fill_t(uint64_t *p, size_t n, G g, bool streaming)
+struct CpuFeatures { bool avx2 = false, avx = false, clflushopt = false; size_t line = 64; };
+const CpuFeatures &cpu()
 {
+    static const CpuFeatures f = [] {
+        CpuFeatures c;
 #if defined(__x86_64__)
-    if (streaming) {
-        for (size_t i = 0; i < n; i++) _mm_stream_si64((long long *)&p[i], (long long)g.next());
-        _mm_sfence();
-        return;
-    }
+        __builtin_cpu_init();
+        c.avx2 = __builtin_cpu_supports("avx2");
+        c.avx = __builtin_cpu_supports("avx");
+        unsigned a, b, cx, d;
+        if (__get_cpuid(1, &a, &b, &cx, &d) && (b >> 8 & 0xff)) c.line = (b >> 8 & 0xff) * 8;
+        if (__get_cpuid_count(7, 0, &a, &b, &cx, &d)) c.clflushopt = b >> 23 & 1;
 #endif
-    (void)streaming;
-    for (size_t i = 0; i < n; i++) p[i] = g.next();
+        return c;
+    }();
+    return f;
 }
 
-template <class G> size_t verify_t(const uint64_t *p, size_t n, G g, size_t *first_bad, uint64_t *first_actual)
+inline uint64_t fold(uint64_t x) { return (x & 0xffffffff) + (x >> 32); }
+
+#if defined(__x86_64__)
+__attribute__((target("avx2"))) inline __m256i fold4(__m256i x)
 {
-    size_t bad = 0;
-    for (size_t i = 0; i < n; i++) {
-        const uint64_t v = p[i];
-        if (v != g.next()) [[unlikely]] {
-            if (!bad && first_bad) *first_bad = i;
-            if (!bad && first_actual) *first_actual = v;
-            bad++;
+    return _mm256_add_epi64(_mm256_and_si256(x, _mm256_set1_epi64x(0xffffffff)), _mm256_srli_epi64(x, 32));
+}
+
+// The AVX2 checksum: four interleaved Fletcher lanes, merged at the end. Equal to the scalar one in all but
+// rare overflow cases, as in ramtest.dll; one run only ever compares results of the same function.
+__attribute__((target("avx2"))) uint64_t checksum_avx2(const void *p, size_t bytes)
+{
+    const __m128i *q = (const __m128i *)p;
+    __m256i a = _mm256_setzero_si256(), b = a;
+    for (size_t left = bytes / 16; left;) {
+        size_t n = std::min<size_t>(left, 92679);
+        left -= n;
+        while (n--) {
+            a = _mm256_add_epi64(_mm256_cvtepu32_epi64(_mm_loadu_si128(q++)), a);
+            b = _mm256_add_epi64(b, a);
         }
+        a = fold4(a);
+        b = fold4(b);
     }
-    return bad;
+    alignas(32) uint64_t al[4], bl[4];
+    _mm256_store_si256((__m256i *)al, fold4(a));
+    _mm256_store_si256((__m256i *)bl, fold4(b));
+    uint64_t A = fold(al[0] + al[1] + al[2] + al[3]);
+    uint64_t B = fold(4 * bl[0] + (4 * bl[1] - al[1]) + (4 * bl[2] - 2 * al[2]) + (4 * bl[3] - 3 * al[3]));
+    if (A == 0xffffffff) A = 0;
+    if (B == 0xffffffff) B = 0;
+    return B << 32 | A;
 }
 
-// (index, expected) of mismatches on a re-read, always including `first`: a read error may not repeat.
-template <class G> void scan_t(const uint64_t *p, size_t n, G g, size_t first, std::vector<std::pair<size_t, uint64_t>> &out, size_t max)
+__attribute__((target("clflushopt"))) void flush_opt(const char *p, size_t n, size_t line)
 {
-    for (size_t i = 0; i < n && out.size() < max; i++) {
-        uint64_t e = g.next();
-        if (i == first || p[i] != e) out.emplace_back(i, e);
+    _mm_mfence();
+    for (size_t o = 0; o + line <= n; o += line) _mm_clflushopt((void *)(p + o));
+    _mm_mfence();
+}
+#endif
+
+// ramtest.dll's FPU load: 8 values (8 vectors with AVX) through dependent multiply, add, divide and subtract
+// rings, n times. The values run off to inf/NaN at once; only the work counts.
+constexpr double kFpu[8] = { 0x1.e3353135c66a2p+2, 0x1.10f292ed21e54p+2, 0x1.81b52d7f036bap+0, 0x1.99aaccaf33559p+2,
+                             0x1.ae244fdf5c4f0p+1, 0x1.f3190252e6326p+2, 0x1.2d1216065a245p+3, 0x1.95da6b032bb54p+1 };
+#define KAWORU_FPU_RINGS(V)                                                         \
+    volatile V v[8];                                                                \
+    for (int k = 0; k < 8; k++) v[k] = V {} + kFpu[k];                              \
+    for (size_t i = 0; i < n; i++) {                                                \
+        for (int k = 0; k < 8; k++) v[k] = v[k] * v[(k + 1) & 7];                   \
+        for (int k = 0; k < 8; k++) v[k] = v[k] + v[(k + 1) & 7];                   \
+        for (int k = 0; k < 8; k++) v[k] = v[k] / v[(k + 1) & 7];                   \
+        for (int k = 0; k < 8; k++) v[k] = v[k] - v[(k + 1) & 7];                   \
     }
-}
-}   // namespace
-
-void fill_pattern(uint64_t *p, size_t n, uint64_t seed, uint64_t index, RngMode rng, bool streaming)
+void fpu_scalar(size_t n) { KAWORU_FPU_RINGS(double) }
+#if defined(__x86_64__)
+__attribute__((target("avx"))) void fpu_avx(size_t n)
 {
-    if (rng == RngMode::Xorwow) fill_t(p, n, XorwowGen(seed, index), streaming);
-    else fill_t(p, n, SplitGen(seed, index), streaming);
+    typedef double v4d __attribute__((vector_size(32)));
+    KAWORU_FPU_RINGS(v4d)
 }
+#endif
+#undef KAWORU_FPU_RINGS
 
-size_t verify_pattern(const uint64_t *p, size_t n, uint64_t seed, uint64_t index, RngMode rng, size_t *first_bad, uint64_t *first_actual)
-{
-    return rng == RngMode::Xorwow ? verify_t(p, n, XorwowGen(seed, index), first_bad, first_actual)
-                                  : verify_t(p, n, SplitGen(seed, index), first_bad, first_actual);
-}
-
-static void flush_lines(const void *p, size_t n)
+void stress_fpu(size_t n)
 {
 #if defined(__x86_64__)
-    for (size_t o = 0; o < n; o += 64) _mm_clflush((const char *)p + o);
+    if (cpu().avx) return fpu_avx(n);
+#endif
+    fpu_scalar(n);
+}
+
+void flush_lines(const void *p, size_t n)   // ramtest.dll: mfence, clflushopt (else clflush) every line, mfence
+{
+#if defined(__x86_64__)
+    const CpuFeatures &c = cpu();
+    if (c.clflushopt) return flush_opt((const char *)p, n, c.line);
+    _mm_mfence();
+    for (size_t o = 0; o + c.line <= n; o += c.line) _mm_clflush((const char *)p + o);
     _mm_mfence();
 #else
     (void)p; (void)n;
 #endif
 }
 
-static double fpu_burn(size_t n)   // dependent multiply-add chains to load the FP units
+void random_fill(void *p, size_t n)   // RtlGenRandom. The data only has to be varied: a failed call leaves the old data
 {
-    double a[8] = { 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8 };
-    for (size_t i = 0; i < n; i++)
-        for (double &x : a) x = x * 0.999999999 + 1e-9;
-    double s = 0;
-    for (double x : a) s += x;
-    return s;
+    for (char *q = (char *)p; n;) {
+        const ssize_t got = getrandom(q, n, 0);
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR) continue;
+            return;
+        }
+        q += got;
+        n -= (size_t)got;
+    }
 }
 
-static uint64_t random_u64()
+void xorwow_fill(uint32_t *p, size_t n, uint32_t s[6])   // Marsaglia xorwow; the per-thread state carries on
 {
-    uint64_t v = 0;
-    if (getrandom(&v, sizeof v, 0) != (ssize_t)sizeof v)
-        v = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() ^ (uint64_t)getpid() << 32;
-    return v;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t t = s[0] ^ (s[0] >> 2);
+        s[0] = s[1]; s[1] = s[2]; s[2] = s[3]; s[3] = s[4];
+        s[4] = (s[4] ^ (s[4] << 4)) ^ (t ^ (t << 1));
+        p[i] = (s[5] += 362437u) + s[4];
+    }
+}
+}   // namespace
+
+uint64_t checksum_scalar(const void *p, size_t bytes)
+{
+    const uint32_t *w = (const uint32_t *)p;
+    uint64_t a = 0, b = 0;
+    for (size_t left = bytes / 4; left;) {
+        size_t n = std::min<size_t>(left, 92679);   // the most words before the sums can overflow
+        left -= n;
+        while (n--) { a += *w++; b += a; }
+        a = fold(a);
+        b = fold(b);
+    }
+    a = fold(a);
+    b = fold(b);
+    if (a == 0xffffffff) a = 0;
+    if (b == 0xffffffff) b = 0;
+    return b << 32 | a;
+}
+
+uint64_t checksum(const void *p, size_t bytes)
+{
+#if defined(__x86_64__)
+    if (cpu().avx2) return checksum_avx2(p, bytes);
+#endif
+    return checksum_scalar(p, bytes);
+}
+
+__attribute__((target_clones("avx2", "default")))
+void transform(void *block, size_t bytes, uint64_t key, bool inverse, bool streaming)
+{
+    uint64_t *p = (uint64_t *)block;
+    const size_t n = bytes / 8;
+    const unsigned op = (unsigned)(key & 3) ^ (inverse && (key & 3) < 2);   // the inverse of add is sub and back
+#if defined(__x86_64__)
+    if (streaming) {   // non-temporal stores: the closest user space gets to write-combining or uncached memory
+        for (size_t i = 0; i < n; i++) {
+            const uint64_t v = p[i];
+            _mm_stream_si64((long long *)&p[i], (long long)(op == 0 ? v + key : op == 1 ? v - key : op == 2 ? v ^ key : ~v));
+        }
+        _mm_sfence();
+        return;
+    }
+#endif
+    (void)streaming;
+    switch (op) {
+    case 0: for (size_t i = 0; i < n; i++) p[i] += key; break;
+    case 1: for (size_t i = 0; i < n; i++) p[i] -= key; break;
+    case 2: for (size_t i = 0; i < n; i++) p[i] ^= key; break;
+    default: for (size_t i = 0; i < n; i++) p[i] = ~p[i]; break;
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -218,8 +294,8 @@ static double now_s()
 
 namespace {
 struct PerThread {
-    std::atomic<uint64_t> verified { 0 }, errors { 0 };
-    std::atomic<uint64_t> phase_base { 0 };   // `verified` when this thread's current phase began
+    std::atomic<uint64_t> rounds { 0 }, errors { 0 };   // rounds started: each credits kRoundCredit coverage
+    std::atomic<uint64_t> phase_base { 0 };   // `rounds` when this thread's current phase began
     std::atomic<int> cpu { -1 };
     std::atomic<bool> active { false };
     bool reached = false;   // this thread's own coverage limit; touched by its worker only
@@ -235,11 +311,11 @@ struct Engine::Impl {
     std::vector<int> cpus;   // pin target per worker, -1 = none
     std::vector<int> nodes;  // NUMA node per worker, -1 = leave to the kernel
     size_t region_bytes = 0;
-    uint64_t test_bytes = 0, phase_target = 0;
+    uint64_t test_bytes = 0, phase_rounds = 0;   // rounds per thread per page-size phase
 
     std::atomic<int> state { (int)State::Idle }, reason { (int)StopReason::None };
     std::atomic<bool> stop_req { false }, finished { false };
-    std::atomic<uint64_t> verified { 0 }, errors { 0 };
+    std::atomic<uint64_t> rounds { 0 }, errors { 0 };
     std::atomic<unsigned> testing { 0 }, phase { 0 }, unlocked { 0 };
     std::atomic<unsigned> at_limit { 0 }, phase_done { 0 };   // threads past their coverage limit / phase share
     std::atomic<double> backed { -1 }, t_start { 0 }, t_end { -1 };
@@ -248,7 +324,6 @@ struct Engine::Impl {
     uint64_t ecc_ce0 = 0, ecc_ue0 = 0;
     bool edac = false;
     int pagemap = -1;   // /proc/self/pagemap, root only (PFNs read as 0 otherwise)
-    uint64_t seed_base = 0;
     InstanceLock lock;
 
     ~Impl() { if (pagemap >= 0) close(pagemap); }
@@ -280,8 +355,13 @@ struct Engine::Impl {
     void setup_thread(unsigned t);
     void worker(unsigned t);
     void test_loop(unsigned t, Region &r, unsigned ph, PageSize pg);
-    void record(unsigned t, unsigned ph, const uint64_t *block, size_t words, uint64_t seed, uint64_t index, size_t bad,
-                size_t first, uint64_t first_actual, uint64_t offset, const PageSize &pg);
+    bool cov_limit_hit(unsigned t, uint64_t mine, uint64_t limit)   // true once, when the last thread reaches the limit
+    {
+        if (!limit || per[t].reached || mine < limit) return false;
+        per[t].reached = true;   // this thread is done; it keeps testing until all are
+        return ++at_limit == cfg.threads;
+    }
+    void record(unsigned t, unsigned ph, const char *base, size_t len, uint64_t expected, uint64_t actual, const PageSize &pg);
     uint64_t phys_of(const void *p) const;
     void sample();
     void run_controller();
@@ -336,80 +416,77 @@ void Engine::Impl::sample()   // controller: DIMM temperature and EDAC counters,
     if (edac && read_edac(&ce, &ue)) { ecc_ce = (int64_t)(ce - ecc_ce0); ecc_ue = (int64_t)(ue - ecc_ue0); }
 }
 
-void Engine::Impl::record(unsigned t, unsigned ph, const uint64_t *block, size_t words, uint64_t seed, uint64_t index, size_t bad,
-                          size_t first, uint64_t first_actual, uint64_t offset, const PageSize &pg)
+void Engine::Impl::record(unsigned t, unsigned ph, const char *base, size_t len, uint64_t expected, uint64_t actual, const PageSize &pg)
 {
-    per[t].errors += bad;
-    uint64_t total = errors += bad;
-    size_t room;
+    per[t].errors++;
+    const uint64_t total = ++errors;
+    bool room;
     {
         std::lock_guard g(mu);
-        room = errs.size() < 1000 ? std::min<size_t>(16, 1000 - errs.size()) : 0;
+        room = errs.size() < 1000;
     }
-    if (room) {   // scanned without the lock: a 4 MiB re-read would stall snapshots and the other threads
-        std::vector<std::pair<size_t, uint64_t>> found;
-        if (cfg.rng == RngMode::Xorwow) scan_t(block, words, XorwowGen(seed, index), first, found, room);
-        else scan_t(block, words, SplitGen(seed, index), first, found, room);
-        const double cov = test_bytes ? (double)verified.load() / (double)test_bytes : 0, when = elapsed(), dimm = dimm_now;
-        std::vector<ErrorRecord> recs;
-        for (auto &[i, e] : found) {
-            const volatile uint64_t *w = (const volatile uint64_t *)block + i;
-            const uint64_t seen = i == first ? first_actual : *w;
-            flush_lines((const void *)w, 8);   // the re-read below comes from DRAM (x86-64), not the cache the verify filled
-            const bool stored = *w != e;
-            recs.push_back({ when, cov, t, ph, offset + i * 8, e, seen, pg.name(), stored, phys_of((const void *)w), dimm });
-        }
+    if (room) {
+        flush_lines(base, len);   // read the region again from DRAM (x86-64): is the bad data stored, or was it a bad read?
+        const bool stored = checksum(base, len) != expected;
+        ErrorRecord r { elapsed(), (double)rounds.load() * kRoundCredit / cfg.threads, t, ph, 0, expected, actual, pg.name(),
+                        stored, phys_of(base), dimm_now };
         std::lock_guard g(mu);
-        for (auto &r : recs) if (errs.size() < 1000) errs.push_back(std::move(r));
+        if (errs.size() < 1000) errs.push_back(std::move(r));
     }
     if (cfg.error_limit && total >= cfg.error_limit) request_stop(StopReason::Errors);
 }
 
+// One ramtest.dll iteration over the thread's region: fill it with random data and checksum it; 4 rounds that
+// transform every 4 KiB block by a key taken from the previous block's checksum (add, sub, xor or not by key & 3);
+// 4 rounds that undo them in reverse; then the region checksum must match again. A mismatch is one error.
 void Engine::Impl::test_loop(unsigned t, Region &r, unsigned ph, PageSize pg)
 {
-    const size_t block = std::min<size_t>(r.len, 4u << 20), nblocks = (r.len + block - 1) / block;
-    auto len = [&](size_t b) { return std::min(block, r.len - b * block); };   // the last block may be shorter
+    char *const base = (char *)r.ptr;
+    const size_t blocks = r.len / kBlock;
     const bool stream = cfg.cache == CacheMode::WriteCombine || cfg.cache == CacheMode::Disabled;
     const bool flush = cfg.cache == CacheMode::Default || cfg.cache == CacheMode::Disabled;
     const bool rotate = cfg.pages.size() > 1;
     // Limits are per thread: with an aggregate, fast threads (P-cores, lone SMT threads) would cover for slow ones.
-    const uint64_t cov_limit = cfg.coverage_limit > 0 ? (uint64_t)(cfg.coverage_limit / 100.0 * (double)r.len) : 0;
-    const uint64_t phase_share = phase_target / cfg.threads;
+    const uint64_t cov_rounds = cfg.coverage_limit > 0 ? (uint64_t)std::ceil(cfg.coverage_limit / 100.0 / kRoundCredit) : 0;
     uint64_t in_phase = 0;
-    per[t].phase_base = per[t].verified.load();
+    per[t].phase_base = per[t].rounds.load();
     bool phase_reached = false;
-    volatile double sink = 0;
-    for (uint64_t pass = 0;; pass++) {
-        const uint64_t seed = cfg.rng == RngMode::Default ? random_u64() : splitmix(seed_base + ((uint64_t)t << 40) + ((uint64_t)ph << 24) + pass);
-        for (size_t b = 0; b < nblocks; b++) {
-            if (stop_req || (rotate && phase_done == cfg.threads)) return;
-            fill_pattern((uint64_t *)(r.ptr + b * block), len(b) / 8, seed, b, cfg.rng, stream);
-        }
-        if (cfg.inject_errors && t == 0 && ph == 0 && pass == 0) {
+    uint32_t xw[6];
+    random_fill(xw, sizeof xw);
+    for (uint64_t iter = 0;; iter++) {
+        if (cfg.rng == RngMode::Xorwow) xorwow_fill((uint32_t *)base, r.len / 4, xw);
+        else for (size_t b = 0; b < blocks; b++) random_fill(base + b * kBlock, kBlock);
+        if (flush) flush_lines(base, r.len);
+        const uint64_t expected = checksum(base, r.len);
+        if (cfg.inject_errors && t == 0 && ph == 0 && iter == 0) {
             const size_t words = r.len / 8;
             for (unsigned k = 0; k < cfg.inject_errors; k++)
-                ((volatile uint64_t *)r.ptr)[(k + 1) * (words / (cfg.inject_errors + 1))] ^= 1ull << (k % 64);
+                ((volatile uint64_t *)base)[(k + 1) * (words / (cfg.inject_errors + 1))] ^= 1ull << (k % 64);
         }
-        for (size_t b = 0; b < nblocks; b++) {
+        for (int round = 0; round < 8; round++) {
             if (stop_req) return;
-            const uint64_t *p = (const uint64_t *)(r.ptr + b * block);
-            const size_t n = len(b);
-            if (flush) flush_lines(p, n);
-            size_t first = 0;
-            uint64_t first_actual = 0;
-            const size_t bad = verify_pattern(p, n / 8, seed, b, cfg.rng, &first, &first_actual);
-            if (bad) [[unlikely]] record(t, ph, p, n / 8, seed, b, bad, first, first_actual, b * block, pg);
-            if (cfg.stress_fpu) sink = sink + fpu_burn(n / 64);
-            const uint64_t mine = per[t].verified += n;
-            verified += n;
-            in_phase += n;
-            if (cov_limit && !per[t].reached && mine >= cov_limit) {   // this thread is done; it keeps testing until all are
-                per[t].reached = true;
-                if (++at_limit == cfg.threads) request_stop(StopReason::Coverage);
+            const uint64_t mine = ++per[t].rounds;   // ramtest.dll credits coverage as a round starts
+            rounds++;
+            if (cov_limit_hit(t, mine, cov_rounds)) request_stop(StopReason::Coverage);
+            if (rotate && !phase_reached && ++in_phase >= phase_rounds) { phase_reached = true; phase_done++; }
+            const bool undo = round >= 4;
+            uint64_t key = expected;
+            for (size_t b = 0; b < blocks; b++) {
+                if (stop_req) return;   // ramtest.dll only checks between rounds; this keeps Stop prompt on big regions
+                char *p = base + b * kBlock;
+                if (!undo) transform(p, kBlock, key, false, stream);
+                if (cfg.stress_fpu) stress_fpu(64);
+                if (flush) flush_lines(p, kBlock);
+                const uint64_t sum = checksum(p, kBlock);
+                if (undo) transform(p, kBlock, key, true, stream);
+                key = sum;
+                sched_yield();   // Sleep(0)
             }
-            if (rotate && !phase_reached && in_phase >= phase_share) { phase_reached = true; phase_done++; }
-            if (rotate && phase_done == cfg.threads) return;
         }
+        if (flush) flush_lines(base, r.len);
+        const uint64_t actual = checksum(base, r.len);
+        if (actual != expected) [[unlikely]] record(t, ph, base, r.len, expected, actual, pg);
+        if (rotate && phase_done == cfg.threads) return;   // between iterations: no work is left unchecked
     }
 }
 
@@ -558,8 +635,7 @@ bool Engine::start(const Config &cfg, std::string *error)
     m.cfg = cfg;
     m.region_bytes = region;
     m.test_bytes = (uint64_t)region * cfg.threads;
-    m.phase_target = std::max<uint64_t>(4u << 20, (uint64_t)(cfg.rotate_percent / 100.0 * (double)m.test_bytes));
-    m.seed_base = random_u64();
+    m.phase_rounds = std::max<uint64_t>(1, (uint64_t)std::ceil(cfg.rotate_percent / 100.0 / kRoundCredit));
     m.per = std::make_unique<PerThread[]>(cfg.threads);
     if (m.test_bytes < cfg.size_mb * 1048576 / 10 * 9)
         m.msg("testing " + std::to_string(m.test_bytes >> 20) + " of the " + std::to_string(cfg.size_mb) +
@@ -619,8 +695,8 @@ Snapshot Engine::snapshot() const
     s.test_bytes = m.test_bytes;
     if (s.state == State::Idle) return s;
     s.elapsed_s = m.elapsed();
-    s.verified_bytes = m.verified;
-    s.coverage = m.test_bytes ? (double)s.verified_bytes / (double)m.test_bytes : 0;
+    s.coverage = (double)m.rounds * kRoundCredit / m.cfg.threads;
+    s.verified_bytes = (uint64_t)(s.coverage * (double)m.test_bytes);
     s.errors = m.errors;
     s.speed_mb_s = s.elapsed_s > 0 ? (double)s.verified_bytes / 1048576.0 / s.elapsed_s : 0;
     s.phase = m.phase;
@@ -637,12 +713,12 @@ Snapshot Engine::snapshot() const
     s.ecc_ce = m.ecc_ce;
     s.ecc_ue = m.ecc_ue;
     for (unsigned t = 0; t < m.cfg.threads; t++) {
-        s.threads.push_back({ m.region_bytes ? (double)m.per[t].verified / (double)m.region_bytes : 0, m.per[t].errors,
+        s.threads.push_back({ (double)m.per[t].rounds * kRoundCredit, m.per[t].errors,
                               m.per[t].cpu, m.per[t].active });
         s.min_thread_coverage = t ? std::min(s.min_thread_coverage, s.threads.back().coverage) : s.threads.back().coverage;
-        if (s.phases > 1 && m.phase_target >= m.cfg.threads) {
-            const uint64_t base = m.per[t].phase_base, v = m.per[t].verified;   // base first: it only moves up to `verified`
-            const double p = std::min(1.0, (double)(v > base ? v - base : 0) / (double)(m.phase_target / m.cfg.threads));
+        if (s.phases > 1) {
+            const uint64_t base = m.per[t].phase_base, v = m.per[t].rounds;   // base first: it only moves up to `rounds`
+            const double p = std::min(1.0, (double)(v > base ? v - base : 0) / (double)m.phase_rounds);
             s.phase_progress = t ? std::min(s.phase_progress, p) : p;
         }
     }
@@ -658,27 +734,11 @@ std::vector<ErrorRecord> Engine::errors(size_t from) const
 std::string error_summary(const std::vector<ErrorRecord> &errs)
 {
     if (errs.empty()) return "";
-    std::set<std::tuple<unsigned, unsigned, uint64_t>> where;   // offsets point at new memory every phase
-    std::set<uint64_t> phys;
-    size_t stored = 0, bits[64] = {};
-    for (const auto &e : errs) {
-        where.insert({ e.phase, e.thread, e.offset });
-        if (e.phys) phys.insert(e.phys);
-        stored += e.repeatable;
-        for (uint64_t x = e.expected ^ e.actual; x; x &= x - 1) bits[__builtin_ctzll(x)]++;
-    }
-    std::vector<int> order(64);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bits[a] > bits[b]; });
-    std::string s = std::to_string(errs.size()) + " recorded error(s) at " + std::to_string(where.size()) + " location(s)";
-    if (!phys.empty()) s += " (" + std::to_string(phys.size()) + " physical address(es))";
-    s += "; " + std::to_string(stored) + " stored (still wrong when re-read from DRAM), " + std::to_string(errs.size() - stored) +
-         " read-only; flipped bits:";
-    for (int k = 0; k < 64 && bits[order[k]]; k++) {
-        if (k == 8) { s += " ..."; break; }
-        s += " " + std::to_string(order[k]) + " (" + std::to_string(100 * bits[order[k]] / errs.size()) + "%)";
-    }
-    return s;
+    std::set<std::pair<unsigned, unsigned>> where;   // (phase, thread): every phase tests new memory
+    size_t stored = 0;
+    for (const auto &e : errs) { where.insert({ e.phase, e.thread }); stored += e.repeatable; }
+    return std::to_string(errs.size()) + " recorded checksum mismatch(es) in " + std::to_string(where.size()) + " thread region(s); " +
+           std::to_string(stored) + " stored (still wrong when re-read from DRAM), " + std::to_string(errs.size() - stored) + " read-only";
 }
 
 std::vector<std::string> Engine::take_messages()

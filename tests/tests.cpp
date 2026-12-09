@@ -42,36 +42,35 @@ static Config small(unsigned threads = 2, uint64_t mb = 64)
     return c;
 }
 
-static void t_pattern()
+static void t_checksum()
 {
-    std::vector<uint64_t> buf(4096);
-    for (RngMode m : { RngMode::Default, RngMode::Xorwow })
-        for (bool stream : { false, true }) {
-            fill_pattern(buf.data(), buf.size(), 42, 7, m, stream);
-            size_t first = 99;
-            CHECK(verify_pattern(buf.data(), buf.size(), 42, 7, m, &first) == 0);
-            buf[1234] ^= 1ull << 17;
-            buf[3000] ^= 1;
-            CHECK(verify_pattern(buf.data(), buf.size(), 42, 7, m, &first) == 2);
-            CHECK(first == 1234);
-            uint64_t got = 0;
-            CHECK(verify_pattern(buf.data(), buf.size(), 42, 7, m, &first, &got) == 2 && got == buf[1234]);
-            CHECK(verify_pattern(buf.data(), buf.size(), 43, 7, m, nullptr) > 4000);   // wrong seed: all differ
-        }
+    const uint32_t four[4] = { 1, 2, 3, 4 };   // a = 1+2+3+4, b = 1+3+6+10
+    CHECK(checksum_scalar(four, 16) == (20ull << 32 | 10) && checksum(four, 16) == (20ull << 32 | 10));
+    std::vector<uint64_t> buf(1 << 17);   // 1 MiB: more than one 92679-word chunk of the scalar sum
+    uint64_t x = 42;
+    for (auto &v : buf) v = x = x * 6364136223846793005ull + 1442695040888963407ull;
+    const uint64_t c = checksum(buf.data(), buf.size() * 8);
+    CHECK(c == checksum_scalar(buf.data(), buf.size() * 8));   // AVX2 lanes agree with the plain sum on this data
+    buf[777] ^= 1ull << 40;
+    CHECK(checksum(buf.data(), buf.size() * 8) != c);
 }
 
-static void t_rng_modes()
+static void t_transform()
 {
-    std::vector<uint64_t> a(1024), b(1024), c(1024);
-    fill_pattern(a.data(), a.size(), 1, 0, RngMode::Default, false);
-    fill_pattern(b.data(), b.size(), 1, 0, RngMode::Xorwow, false);
-    fill_pattern(c.data(), c.size(), 1, 1, RngMode::Default, false);
-    CHECK(a != b);
-    CHECK(a != c);
-    // roughly half the bits set: a pattern, not a constant
-    size_t ones = 0;
-    for (uint64_t v : b) ones += (size_t)__builtin_popcountll(v);
-    CHECK(ones > 1024 * 64 * 45 / 100 && ones < 1024 * 64 * 55 / 100);
+    std::vector<uint64_t> a(512), b;
+    uint64_t x = 7;
+    for (auto &v : a) v = x = x * 6364136223846793005ull + 1442695040888963407ull;
+    for (bool stream : { false, true })
+        for (uint64_t op = 0; op < 4; op++) {
+            const uint64_t key = 0x9e3779b97f4a7c10ull | op;
+            b = a;
+            transform(b.data(), 4096, key, false, stream);
+            CHECK(b != a);
+            CHECK(op != 3 || b[5] == ~a[5]);
+            CHECK(op != 0 || b[5] == a[5] + key);
+            transform(b.data(), 4096, key, true, stream);
+            CHECK(b == a);
+        }
 }
 
 static void t_cli_args()
@@ -198,34 +197,21 @@ static void t_engine_clean()
     CHECK(s.min_thread_coverage >= 3.0);
 }
 
-static void t_tail_block()   // 6 MB region = one 4 MB block + a 2 MB tail: all of it must be verified
-{
-    Engine e;
-    Config c = small(1, 6);
-    c.coverage_limit = 100;
-    c.inject_errors = 3;   // flips at 1.5, 3 and 4.5 MB
-    Snapshot s = run(e, c);
-    CHECK(s.test_bytes == 6u << 20 && s.errors == 3);
-    bool tail = false;
-    for (auto &r : e.errors()) tail |= r.offset >= 4u << 20;
-    CHECK(tail);
-}
-
 static void t_engine_errors()
 {
     Engine e;
     Config c = small(1, 32);
     c.inject_errors = 5;
     Snapshot s = run(e, c);
-    CHECK(s.errors == 5 && s.reason == StopReason::Coverage);
+    CHECK(s.errors == 1 && s.reason == StopReason::Coverage);   // all 5 flips land in one iteration: one checksum mismatch
     auto recs = e.errors();
-    CHECK(recs.size() == 5);
-    for (auto &r : recs) CHECK(__builtin_popcountll(r.expected ^ r.actual) == 1 && r.thread == 0 && r.phase == 0);
+    CHECK(recs.size() == 1);
+    for (auto &r : recs) CHECK(r.expected != r.actual && r.thread == 0 && r.phase == 0 && r.coverage > 0);
 #if defined(__x86_64__)
     for (auto &r : recs) CHECK(r.repeatable);   // the flips are in memory: still wrong when re-read from DRAM
 #endif
     std::string sum = error_summary(recs);
-    CHECK(sum.find("5 recorded error(s) at 5 location(s)") == 0);
+    CHECK(sum.find("1 recorded checksum mismatch(es) in 1 thread region(s); 1 stored") == 0);
     CHECK(error_summary({}).empty());
 }
 
@@ -430,8 +416,8 @@ static void t_stop_and_restart()
 int main(int argc, char **argv)
 {
     std::map<std::string, std::function<void()>> cases = {
-        { "pattern", t_pattern }, { "rng_modes", t_rng_modes }, { "cli_args", t_cli_args }, { "page_parse", t_page_parse },
-        { "page_iteration", t_page_iteration }, { "engine_clean", t_engine_clean }, { "engine_errors", t_engine_errors }, { "tail_block", t_tail_block },
+        { "checksum", t_checksum }, { "transform", t_transform }, { "cli_args", t_cli_args }, { "page_parse", t_page_parse },
+        { "page_iteration", t_page_iteration }, { "engine_clean", t_engine_clean }, { "engine_errors", t_engine_errors },
         { "error_limit", t_error_limit }, { "cache_modes", t_cache_modes }, { "history", t_history }, { "settings", t_settings },
         { "meminfo", t_meminfo }, { "dmi", t_dmi }, { "topology", t_topology }, { "duration_stop", t_duration_stop },
         { "stop_and_restart", t_stop_and_restart },

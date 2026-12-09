@@ -1,6 +1,7 @@
-// The test engine: N worker threads, each owning one region of test memory. Every pass a worker fills
-// its region with a seeded pseudo-random pattern, then regenerates the pattern and compares. Coverage =
-// bytes verified / test size (1.0 = every byte checked once). Page-size iteration runs the test in
+// The test engine: N worker threads, each owning one region of test memory and running the Karhu RAM Test
+// (ramtest.dll) algorithm on it: fill with random data, checksum, 4 key-chained transform rounds over every
+// 4 KiB block, 4 rounds undoing them, compare the checksum. Coverage is ramtest.dll's: each round credits
+// 0.9375 % of the thread's region, so one iteration (8 rounds) = 7.5 %. Page-size iteration runs the test in
 // phases, freeing and re-allocating all memory with the next page size every `rotate_percent` coverage.
 #pragma once
 #include "pages.h"
@@ -32,7 +33,7 @@ struct Config {
     Priority priority = Priority::Normal;
     bool pin_threads = true;
     bool lock_memory = true;
-    unsigned inject_errors = 0;         // testing: flip this many bits after the first fill
+    unsigned inject_errors = 0;         // testing: flip this many bits in thread 0 after the first checksum
 };
 
 enum class State { Idle, Allocating, Running, Stopping, Finished };
@@ -42,14 +43,14 @@ const char *to_string(StopReason);
 
 struct ThreadStats { double coverage = 0; uint64_t errors = 0; int cpu = -1; bool active = false; };
 
-struct ErrorRecord {
+struct ErrorRecord {                    // one iteration whose region checksum came back different
     double time_s = 0, coverage = 0;    // coverage when found (fraction)
     unsigned thread = 0, phase = 0;
-    uint64_t offset = 0;                // byte offset in the thread's region
-    uint64_t expected = 0, actual = 0;
+    uint64_t offset = 0;                // always 0: the checksum covers the whole region
+    uint64_t expected = 0, actual = 0;  // region checksums
     std::string page;
     bool repeatable = false;            // still wrong when re-read from DRAM: stored data is bad, not just the read
-    uint64_t phys = 0;                  // physical address, 0 = unknown (needs root)
+    uint64_t phys = 0;                  // physical address of the region start, 0 = unknown (needs root)
     double dimm_c = -1;                 // hottest DIMM sensor when found, -1 = no sensor
 };
 
@@ -58,7 +59,7 @@ struct Snapshot {
     StopReason reason = StopReason::None;
     double elapsed_s = 0;
     double coverage = 0;                // fraction
-    uint64_t verified_bytes = 0, test_bytes = 0;
+    uint64_t verified_bytes = 0, test_bytes = 0;   // verified = coverage x test size (KGuiX's unit), not bytes read
     uint64_t errors = 0;
     double speed_mb_s = 0;              // average: coverage * size / time, as KGuiX
     PageSize page;
@@ -95,13 +96,13 @@ private:
     Config cfg_;
 };
 
-// Pattern generators, exposed for tests.
-uint64_t splitmix(uint64_t x);
-void fill_pattern(uint64_t *p, size_t words, uint64_t seed, uint64_t index, RngMode rng, bool streaming);
-size_t verify_pattern(const uint64_t *p, size_t words, uint64_t seed, uint64_t index, RngMode rng, size_t *first_bad,
-                      uint64_t *first_actual = nullptr);
+// ramtest.dll's building blocks, exposed for tests. checksum: Fletcher-64 over 32-bit words (AVX2 variant when
+// the CPU has it); transform: add, sub, xor or not by key & 3, `inverse` undoes it.
+uint64_t checksum(const void *p, size_t bytes);
+uint64_t checksum_scalar(const void *p, size_t bytes);
+void transform(void *block, size_t bytes, uint64_t key, bool inverse, bool streaming);
 
-// One-paragraph digest of the recorded errors: distinct locations, stored vs read, flipped bits. "" when none.
+// One-paragraph digest of the recorded errors: thread regions, stored vs read. "" when none.
 std::string error_summary(const std::vector<ErrorRecord> &errors);
 
 // Rate over the last ~second, for live graphs. Not thread-safe; one per consumer.

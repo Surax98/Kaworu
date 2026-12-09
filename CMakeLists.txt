@@ -63,7 +63,7 @@ file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/test-home)
 file(CHMOD ${CMAKE_BINARY_DIR}/test-home DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 add_executable(kaworu_tests tests/tests.cpp)
 target_link_libraries(kaworu_tests PRIVATE kaworu_core)
-foreach(t pattern rng_modes cli_args page_parse page_iteration engine_clean engine_errors tail_block error_limit cache_modes
+foreach(t checksum transform cli_args page_parse page_iteration engine_clean engine_errors error_limit cache_modes
           history settings meminfo dmi topology duration_stop stop_and_restart)
     add_test(NAME ${t} COMMAND kaworu_tests ${t})
     set_tests_properties(${t} PROPERTIES ENVIRONMENT "XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/config;XDG_STATE_HOME=${CMAKE_BINARY_DIR}/test-home/state;XDG_RUNTIME_DIR=${CMAKE_BINARY_DIR}/test-home" RESOURCE_LOCK engine)
