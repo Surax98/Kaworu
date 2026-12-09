@@ -13,8 +13,13 @@ clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noi
 | BUG-003 | low | gui/mainwindow.cpp:856 | fixed |
 | BUG-004 | low | core/settings.cpp:173 | fixed |
 | BUG-005 | low | core/engine.cpp:490, core/options.cpp:96 | fixed |
+| BUG-006 | medium | core/engine.cpp test_loop | fixed |
+| BUG-007 | medium | core/settings.cpp History::end | fixed |
+| BUG-008 | medium | gui/main.cpp onSignal | fixed |
+| BUG-009 | low | core/settings.cpp resolved_threads, core/sysinfo.cpp pin_order | fixed |
+| BUG-010 | low | core/options.cpp `-e` | fixed |
 | N-1 | low | core/engine.cpp:195 | won't fix |
-| N-2 | low | gui/main.cpp:133 | unverified |
+| N-2 | low | gui/main.cpp:133 | fixed with BUG-008 |
 
 ## BUG-001: closing the GUI right after a test ends records a false crash
 - **Where:** `MainWindow::closeEvent`, gui/mainwindow.cpp:1184
@@ -62,6 +67,47 @@ clang-tidy (bugprone, clang-analyzer, concurrency, cert-err33-c) found style noi
   `PASSED ... (64 MB test size)`. `-m 1e30M` reports "test size too small".
 - **Fix:** `parse_size` rejects sizes that don't fit, and `Engine::start` rejects `size_mb` whose byte count overflows.
 - **Status:** fixed in 280b2ad. Evidence: `kaworu_tests cli_args` (`-m 1e30M` and `-m 17592186044480M` are rejected) and `stop_and_restart` (`Engine::start` refuses 2^44+64 MB). The repro now exits 2 with "bad size".
+
+## BUG-006: coverage limits and page rotation were aggregate: slow threads were under-tested
+- **Where:** `Engine::Impl::test_loop`, core/engine.cpp.
+- **What:** the coverage-limit stop and the phase switch counted the bytes verified by *all* threads. Regions are
+  equal, but threads aren't: P- vs E-cores, SMT siblings, remote NUMA nodes. A "1000 %" run could end with slow
+  threads far below ten passes of their own region, and with a small `--rotate-every` they could miss the end of
+  their region in every phase.
+- **Fix:** each thread has its own limit (`coverage × region`) and its own phase share (`rotate-every × region`). The
+  test stops, or the phase ends, when every thread has reached it; finished threads keep testing so the load stays the
+  same. The displayed coverage stays the KGuiX aggregate; `min_thread_coverage` (Snapshot, CLI, JSON, GUI, history
+  `MinThread:`) shows the guaranteed figure, and the ETA uses it.
+- **Evidence:** `kaworu_tests engine_clean` now checks every thread's coverage ≥ the limit (it checked the mean).
+
+## BUG-007: the history wrote `** PASS **` for aborted runs
+- **Where:** `History::end`, core/settings.cpp.
+- **What:** the verdict came from the error count only, so a run that ended with `StopReason::Failure` (a region that
+  couldn't be mapped) was logged as a pass while the CLI said ABORTED (exit 3).
+- **Fix:** `ABORTED` verdict for failures, also when no speed was recorded yet (it was "Cancelled").
+- **Evidence:** `kaworu_tests history` (aborted entry has ABORTED, no PASS).
+
+## BUG-008: a signal to the GUI left a false `! CRASH !`
+- **Where:** `onSignal`, gui/main.cpp.
+- **What:** SIGTERM/SIGHUP/SIGINT (logout, `kill`) restored THP and `_exit`ed at once, so the run's result was never
+  written and the next start of either front end marked it as a crash, the sign of an unstable overclock.
+- **Fix:** the first signal writes to a self-pipe; a `QSocketNotifier` closes the window without the confirmation
+  dialog, which stops the engine and writes the result. A second signal keeps the old immediate exit. `Pages::get()` is
+  constructed before the handlers are installed, which also closes N-2.
+- **Evidence:** build with `-Werror`, GUI self-tests pass. Not exercised by an automated test (needs a signal to a
+  running GUI).
+
+## BUG-009: thread count and pinning ignored the CPU affinity mask
+- **Where:** `Settings::resolved_threads`, `Topology::pin_order`.
+- **What:** both used every online CPU. Under `taskset` or a cgroup cpuset, pinning to CPUs outside the mask failed
+  silently and *auto* started more threads than the process could run.
+- **Fix:** both use `sched_getaffinity`; a failed pin is logged once.
+- **Evidence:** `kaworu_tests topology` (pin order ⊆ online CPUs).
+
+## BUG-010: `-e N` above 100 was silently clamped to 100
+- **Where:** `parse_cli`, core/options.cpp.
+- **Fix:** values above 100 are refused with the existing "expected 0-100" message.
+- **Evidence:** `kaworu_tests cli_args` (`-e 101` is an error).
 
 ## N-1: lock file in /tmp when XDG_RUNTIME_DIR is unset (won't fix)
 `InstanceLock` falls back to `/tmp/kaworu-<uid>.lock`. Another local user could pre-create it world-writable and hold

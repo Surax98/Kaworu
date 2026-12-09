@@ -70,10 +70,13 @@ must stay free for the kernel and everything else. A fixed size (`16G`, `4096M`)
 region = floor(size / threads / align) × align        align = max(2 MiB, largest hugetlb page in use)
 ```
 
-So the tested total is `region × threads`, which can be slightly below the requested size.
+So the tested total is `region × threads`, which can be slightly below the requested size. When the rounding drops
+more than 10 % (typically with `hugetlb:1g` in the page set, which makes every region a whole number of GiB), the
+log says how much is tested and suggests fewer threads or leaving out `hugetlb:1g`.
 
 **Pinning.** With *Pin threads* on (the default), the CPUs are ordered as "first SMT thread of every core, then
-the SMT siblings". Worker *t* is pinned to entry *t* of that list, so 24 threads on a 24-core / 32-thread CPU get
+the SMT siblings", keeping only the CPUs this process may run on (`taskset`, cgroup cpusets); *auto* threads also
+counts only those. A thread that can't be pinned runs unpinned and the log says so. Worker *t* is pinned to entry *t* of that list, so 24 threads on a 24-core / 32-thread CPU get
 one physical core each. On multi-node systems, each region is bound (`mbind`, preferred) to the NUMA node of its
 worker's CPU, so each thread mostly tests its local memory.
 
@@ -158,10 +161,21 @@ memory-controller instability that only shows under load.
   One flipped bit gives one error; a bad burst can give many.
 - When a block has mismatches, the worker scans it again and records up to 16 errors from it. The first
   mismatch is always recorded with the value from the original read, because a read error may not repeat.
-- At most **1000 errors are recorded in detail**. Each record has the time, coverage, thread, byte offset in the
-  thread's region, page size, expected value, actual value and their XOR. The XOR shows exactly which bits flipped.
-  Errors beyond 1000 are still counted.
-- The history log keeps the first 50 errors (time of each), then writes "Game Over", as KGuiX does.
+- At most **1000 errors are recorded in detail**. Each record has the time, coverage, phase, thread, byte offset in
+  the thread's region, page size, expected value, actual value and their XOR. The XOR shows exactly which bits
+  flipped. Errors beyond 1000 are still counted.
+- **Stored or read-only.** Each recorded word is flushed from the caches (`clflush`) and read again from DRAM:
+  - *stored*: still wrong, so the data in memory is bad (cell, retention or write problem: tRFC, tREFI, tWR, VDD);
+  - *read-only*: correct the second time, so only that read went wrong (read path / memory controller: RTT,
+    VDDQ, VSOC, read timings).
+- **Physical address.** As root, each record also gets the physical address (from `/proc/self/pagemap`). Memory
+  is re-allocated every phase, so only physical addresses show whether the same cell fails again.
+- **DIMM temperature.** The hottest DIMM sensor (`spd5118`, `jc42`) at the time of the error, when there is one.
+- **Summary.** At the end, the CLI, the GUI log and the history give a digest of the recorded errors: how many
+  distinct locations (and physical addresses), how many stored vs read-only, and which bit positions flipped
+  (one bit in most errors usually means one data line or chip).
+- The history log keeps the first 50 errors (time, and DIMM temperature when known), then writes "Game Over",
+  as KGuiX does.
 - With *Beep on error*, the terminal bell (CLI) or system beep (GUI) rings.
 
 A detected error is a real mismatch between what was written and what was read. On a stable system the count is
@@ -171,12 +185,13 @@ always 0.
 
 | Value | Definition |
 | --- | --- |
-| **Coverage** | bytes verified ÷ test size. 100 % = every byte written and checked once; 1000 % = ten times. Only the read sweep counts. |
+| **Coverage** | bytes verified by all threads ÷ test size, as in KGuiX. Only the read sweep counts. |
+| **Slowest thread** | the lowest per-thread coverage. Threads run at different speeds (P- and E-cores, SMT siblings, NUMA), so this is the figure that guarantees "every byte checked N times": 1000 % here = every byte of every region ten times. |
 | **Test speed** | bytes verified ÷ elapsed time (MB/s), the KGuiX average. |
 | **Live rate** | verified MB/s over the last ≥ 0.5 s; this is what the graph draws. |
 | **Max speed** | highest test speed after the *max speed delay* coverage (default 15 %), so the slow start doesn't count. |
 | **Per thread** | each worker's own coverage of its region and its error count. |
-| **Next / ETA** | time to the next full 100 %, or to the coverage limit if one is set: `(target − coverage) × size ÷ speed`. |
+| **Next / ETA** | GUI: time to the next full 100 %, or to the coverage limit if one is set: `(target − slowest thread) × size ÷ speed`. CLI: end of a finite run only (§12). |
 | **Page size, backed %** | the page size of the running phase and how much memory really got it (§4). |
 
 Because every byte is both written and read, the real memory traffic is about twice the shown speed.
@@ -185,7 +200,7 @@ Because every byte is both written and read, the real memory traffic is about tw
 
 | Condition | Checked | Option |
 | --- | --- | --- |
-| Coverage limit | after every verified block | `-c PCT` / *Max coverage* |
+| Coverage limit | after every verified block; the test stops when **every thread** has reached it (finished threads keep testing, so the load stays the same) | `-c PCT` / *Max coverage* |
 | Error limit | on every error | `-e N` / *Stop on error limit* (1–100 in the GUI) |
 | Duration | every 10 ms by the controller | `-d TIME` / *Max duration* |
 | User | Stop button, `Ctrl+C`, SIGTERM/SIGHUP | — |
@@ -211,8 +226,8 @@ phase. The saved settings come back for 4 KB and hugetlb phases, at the end of t
 or SIGHUP. The restore path is async-signal-safe.
 
 **Iteration.** With several page sizes (`-p 2m,4k` or *Iterate*), phase *k* uses size *k* modulo the list length.
-When a phase reaches `--rotate-every` % coverage (default 500 %), all workers stop, free everything, and
-re-allocate with the next size. The `auto` set follows memtest:
+When every thread has verified `--rotate-every` % of its own region in the phase (default 500 %), all workers
+stop, free everything, and re-allocate with the next size. The `auto` set follows memtest:
 - **Without root**: the current THP size, then 4 KB.
 - **As root**: the largest THP size, 4 KB, then every other THP size, largest first.
 
@@ -249,6 +264,9 @@ next phase, or finish: restore THP, release the lock
   interrupted by a signal.
 - **Crash marker.** When a run starts, if the last history entry never got its result line (power loss, hard
   freeze, kernel panic: typical of an unstable overclock), `► STOPPED: ! CRASH !` is appended to it.
+- **Signals.** SIGINT, SIGTERM and SIGHUP (Ctrl+C, `kill`, logging out) stop the test cleanly in both front ends
+  and write its result, so they never leave a false crash marker. A second signal quits at once (THP settings are
+  still restored).
 - **Settings locked while running.** The GUI disables every setting, and the history controls, during a test.
 
 ## 12. Files and output formats
@@ -270,10 +288,42 @@ next phase, or finish: restore THP, release the lock
     Duration:	0:00:00:03
     Coverage:	40075 %
     MaxSpeed:	7496.021
+    MinThread:	39870 %
+    DimmTemp:	33.8 → 35.0 °C (max 35.3)
 ```
+
+The verdict is `** PASS **`, `N Error(s)`, `ABORTED` (memory couldn't be allocated) or `Cancelled` (stopped before
+any speed was recorded). On ECC systems with EDAC, corrected and uncorrected counts are added to it, e.g.
+`** PASS ** (2 ECC-corrected, 0 uncorrected)`. Runs with errors get a `Summary:` line (§6).
 
 **JSON mode** (`kaworu-cli --json`) prints one object per line, with an event type: `start`, `progress` (about
 every second), `page` (phase change), `error`, `message` and `finish` (result and stop reason).
+`error` carries `expected`, `actual` and `xor` as hex strings, `phase`, `repeatable` (stored vs read-only), and
+`phys` and `dimm_c` when known. `progress` and `finish` carry `min_thread_coverage`; `finish` adds the error
+`summary`, `ecc_corrected`/`ecc_uncorrected` (with EDAC) and `dimm_start_c`/`dimm_max_c`/`dimm_end_c`.
+`progress` also has `passes`, `page_label`, `active_threads`, `peak_rate_mb_s`, and when they apply
+`phase_progress` (%), `rotate_in_s` and `eta_s`.
+
+**Live CLI line.** On a terminal, one line redrawn every 0.25 s and cut to the terminal width (lowest-priority
+fields go first: threads/cache, rotation, passes and % of peak, DIMM, then speed and time):
+
+```
+2M THP 1/2 | rot 0:00:00:41 | cov 512.3% min 498.1% | pass 4 | 48.2 GB/s 97% pk | 32 thr default | DIMM 41.5°C | 0:00:03:12 ETA 0:00:01:05 | errors 0
+```
+
+- page size and mechanism of the running phase (`4K`, `2M THP`, `1G HugeTLB`), phase *k* of *n*, and how much
+  memory really got it when below 100 %; `rot` = time to the next page-size rotation;
+- `cov` = KGuiX coverage, `min` = slowest thread, `pass` = full passes of every region (whole `min` hundreds);
+- verified GB/s over the last ≥ 0.5 s and its share of the peak so far (yellow below 90 %: throttling or
+  background load). Memory traffic is about twice the verified rate;
+- `ETA` = end of a finite run (coverage limit from the slowest thread's own pace, or duration, whichever is first);
+- errors in red with their rate per minute.
+
+When piped, the same data as one `key=value` record every 5 s:
+
+```
+t=0:00:03:12 state=running page=2M-THP phase=1/2 rotate_in=0:00:00:41 cov=512.3 min_cov=498.1 passes=4 rate_gbs=48.2 peak_gbs=49.7 threads=32 cache=default dimm_c=41.5 eta=0:00:01:05 errors=0 err_per_min=0.00
+```
 
 **Exit status**: `0` passed, `1` errors found, `2` bad usage, `3` could not run, `130` stopped by a signal.
 
@@ -308,10 +358,11 @@ Carried over from KGuiX:
 
 - **Only the memory under test is tested.** Memory used by the kernel, your desktop and the ~5 % left free is
   not. Close big programs for the widest coverage.
-- **Offsets are virtual.** An error gives the offset inside the thread's region, not a physical address or a
-  DIMM slot. Swap or reseat modules to locate a bad one.
-- **ECC hides what it corrects.** On ECC systems, corrected errors never reach the test. Check the kernel's EDAC
-  counters (e.g. with `rasdaemon`) alongside a run.
+- **No DIMM slot.** An error gives the offset inside the thread's region, and the physical address as root, but
+  not a DIMM slot. Swap or reseat modules to locate a bad one.
+- **ECC hides what it corrects.** On ECC systems, corrected errors never reach the test. When the kernel's EDAC
+  driver is loaded, Kaworu reports how many errors ECC corrected during the run; DDR5's on-die ECC is invisible to
+  any software.
 - **Random patterns, not march tests.** Kaworu is a load test in the style of KGuiX/Karhu: random data at full
   bandwidth on every thread. It doesn't run memtest86-style address or moving-inversion patterns, and it doesn't
   replace them for diagnosing a defective module.
