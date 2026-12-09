@@ -101,8 +101,8 @@ void Settings::clamp()
 {
     size_percent = std::clamp(size_percent, 1u, 99u);
     size_mb = std::max<uint64_t>(size_mb, 1);
-    coverage_limit = std::min(coverage_limit, 1000000u);
-    error_limit = std::min(error_limit, 100u);
+    coverage_limit = std::clamp(coverage_limit, 1u, 1000000u);   // 0 would mean "off" to the engine: stop_on_* say that
+    error_limit = std::clamp(error_limit, 1u, 100u);
     duration_s = std::clamp(duration_s, 1u, 100000000u);
     max_speed_delay = std::min(max_speed_delay, 1000u);
     poll_ms = std::clamp(poll_ms, 10u, 1000u);
