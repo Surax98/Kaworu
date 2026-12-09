@@ -74,6 +74,11 @@ Exit code `0` = passed ✅, `1` = errors found ❌, `2` = bad usage, `3` = could
 
 Settings live in `~/.config/kaworu/kaworu.conf`, history in `~/.local/state/kaworu/history.log`.
 
+## 📖 How it works
+
+The test algorithm, memory allocation, page sizes, error reporting and what every number means:
+**[docs/how-it-works.md](docs/how-it-works.md)**.
+
 ## 🧪 Tests
 
 ```sh
@@ -87,7 +92,7 @@ core/    test engine, settings, system info (no Qt)
 cli/     kaworu-cli
 gui/     kaworu-gui (Qt6): sources, theme/, icons/, fonts/
 tests/   unit tests and the GUI self-test
-docs/    how the test works, the KGuiX → Linux mapping, bug ledger
+docs/    how-it-works.md (in-depth guide), BUGS.md (bug ledger), screenshot
 ```
 
 ## 📜 Credits
