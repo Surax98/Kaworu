@@ -185,9 +185,10 @@ void History::error(uint64_t n, double elapsed_s, double)
 
 void History::end(const Snapshot &s, double max_speed, double mem_usage_percent)
 {
-    if (max_speed == 0 && s.errors == 0) { append(" ► STOPPED:\tCancelled"); return; }
+    const bool aborted = s.reason == StopReason::Failure;
+    if (max_speed == 0 && s.errors == 0 && !aborted) { append(" ► STOPPED:\tCancelled"); return; }
     char b[512];
-    std::string verdict = s.errors ? std::to_string(s.errors) + (s.errors > 1 ? " Errors" : " Error") : "** PASS **";
+    std::string verdict = s.errors ? std::to_string(s.errors) + (s.errors > 1 ? " Errors" : " Error") : aborted ? "ABORTED" : "** PASS **";
     snprintf(b, sizeof b, " ► STOPPED:\t%s\n    MemUsage:\t%.1f %%\n    Duration:\t%s\n    Coverage:\t%.0f %%\n    MaxSpeed:\t%.3f",
              verdict.c_str(), mem_usage_percent, format_duration(s.elapsed_s).c_str(), s.coverage * 100, max_speed);
     append(b);

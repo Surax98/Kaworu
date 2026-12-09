@@ -278,6 +278,12 @@ static void t_history()
     Snapshot none;
     h.end(none, 0, 0);
     CHECK(h.read().find("Cancelled") != std::string::npos);
+    Snapshot failed;   // an aborted run is not a pass, even before any speed was recorded
+    failed.reason = StopReason::Failure;
+    h.begin(c);
+    h.end(failed, 0, 0);
+    auto last = [&] { std::string t = h.read(); return t.substr(t.rfind(" \n\n")); };
+    CHECK(last().find("ABORTED") != std::string::npos && last().find("PASS") == std::string::npos);
     h.clear();
     CHECK(h.read().empty());
     CHECK(format_duration(90061) == "1:01:01:01");
