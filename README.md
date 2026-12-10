@@ -1,5 +1,13 @@
 # 🌙 Kaworu
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Kaworu_logo_white.png">
+    <source media="(prefers-color-scheme: light)" srcset="Kaworu_logo_black.png">
+    <img alt="Kaworu" src="Kaworu_logo_white.png">
+  </picture>
+</p>
+
 > *"You're fragile, like glass. Especially your overclock."*
 >
 > Named after Kaworu Nagisa, the Fifth Child of *Neon Genesis Evangelion*, who could sync with any Eva
